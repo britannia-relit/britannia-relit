@@ -1,0 +1,262 @@
+# Britannia Relit: builds the game for macOS (an app in a disk image), for
+# Windows (an installer, and a zip to run from anywhere) and for Linux (an
+# AppImage).
+#
+# Run it from the Actions tab ("Build releases", then "Run workflow").
+# The builds are kept with the run for 90 days.  To publish them as a release
+# too, fill in a release tag (such as v0.1) when starting it, or push a tag
+# that starts with "v".
+name: Build releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      intel_mac:
+        description: "Also build for Intel Macs when only building (a published release always has it)"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Publish as a release with this tag, such as v0.1 (leave empty to only keep the builds with the run)"
+        type: string
+        default: ""
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    name: macOS (arm64)
+    runs-on: macos-15
+    steps:
+      - name: Install tools and libraries
+        run: |
+          brew update
+          brew install automake autoconf-archive libtool pkg-config libpng libogg libvorbis freetype \
+            fluid-synth mt32emu sdl3 spirv-cross dylibbundler
+          echo "SDL $(pkg-config --modversion sdl3)"
+      - name: Check out
+        uses: actions/checkout@v6
+      - name: Get the Metal compiler
+        # configure finds it and the build compiles the Metal shaders ahead with it.
+        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Configure
+        run: |
+          autoreconf -v -i
+          ./configure --with-optimization=normal --with-debug=no --disable-alsa --disable-timidity-midi
+      - name: Build
+        run: make -j"$(sysctl -n hw.ncpu)"
+      - name: Check the Metal shaders
+        run: |
+          # The lighting needs all of them, each also compiled ahead for size
+          # (spv_to_msl.py --metallib): given only the source, AMD and Intel
+          # graphics take minutes to finish them on the first start.
+          n=$(ls imagewin/shaders/*.frag.spv.h | wc -l)
+          test "$(ls imagewin/shaders/*.frag.msl.h | wc -l)" -eq "$n"
+          test "$(grep -l '_frag_metallib\[\]' imagewin/shaders/*.frag.msl.h | wc -l)" -eq "$n"
+          echo "$n Metal shaders, all compiled"
+      - name: Make the app
+        run: |
+          make bundle bundle_shared
+          rm -rf "Britannia Relit.app"
+          mv Exult.app "Britannia Relit.app"
+          # dylibbundler rewrote the libraries, so sign it all again (ad hoc:
+          # Apple Silicon runs nothing unsigned).
+          codesign --force --deep --sign - "Britannia Relit.app"
+          codesign --verify --deep --strict "Britannia Relit.app"
+          # It must not need anything from Homebrew on the player's Mac.
+          if otool -L "Britannia Relit.app/Contents/MacOS/exult" "Britannia Relit.app/Contents/Resources/lib/"*.dylib \
+              | grep -E '/opt/homebrew|/usr/local'; then
+            echo "The app still uses Homebrew's libraries"
+            exit 1
+          fi
+          "Britannia Relit.app/Contents/MacOS/exult" --version
+      - name: Make the disk image
+        run: |
+          mkdir dmg
+          cp -R "Britannia Relit.app" dmg/
+          ln -s /Applications dmg/Applications
+          cp COPYING dmg/License.txt
+          cat > "dmg/Read Me.txt" <<'EOF'
+          Britannia Relit, a fork of Exult with HD lighting.
+
+          To install, drag "Britannia Relit" onto Applications.
+
+          The app isn't signed by Apple, so the first time macOS will say it
+          can't check it.  Open it once anyway: in System Settings, Privacy &
+          Security, click "Open Anyway" next to Britannia Relit (on older
+          macOS, right-click the app and choose Open).
+
+          You need your own copy of Ultima VII.  Put the games where Exult
+          looks for them; see the ReadMe on https://exult.info/docs.html
+          (section 2.3, "Default game folders on macOS").
+          EOF
+          hdiutil create -volname "Britannia Relit" -srcfolder dmg -format UDZO -ov \
+            BritanniaRelit-macOS-arm64.dmg
+      - name: Keep the disk image
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: BritanniaRelit-macOS-arm64.dmg
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Install tools and libraries
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          release: true
+          install: |
+            base-devel git zip bison flex dos2unix
+            mingw-w64-clang-x86_64-toolchain mingw-w64-clang-x86_64-binutils mingw-w64-clang-x86_64-ntldd
+            mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-fluidsynth mingw-w64-clang-x86_64-libtimidity
+            mingw-w64-clang-x86_64-libogg mingw-w64-clang-x86_64-libvorbis mingw-w64-clang-x86_64-munt-mt32emu
+            mingw-w64-clang-x86_64-libpng mingw-w64-clang-x86_64-zlib mingw-w64-clang-x86_64-freetype
+            mingw-w64-clang-x86_64-sdl3-image mingw-w64-clang-x86_64-pkgconf
+      - name: Check out
+        uses: actions/checkout@v6
+      - name: Build
+        run: |
+          echo "SDL $(pkg-config --modversion sdl3)"
+          make -j4 -f Makefile.mingw DISTPATH=dist dist
+          make -f Makefile.mingw DISTPATH=dist disttest
+      - name: Make the installer
+        run: |
+          cd dist
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" -DMINGW_SYS=clang64 exult_installer.iss
+          mv BritanniaRelit-Setup.exe ../BritanniaRelit-Windows-x64-Setup.exe
+      - name: Make the zip
+        run: |
+          mkdir -p "zip/Britannia Relit"
+          cd "zip/Britannia Relit"
+          cp ../../dist/Exult/x86_64/* .
+          cp -r ../../dist/Exult/data .
+          cp ../../dist/Exult/*.txt ../../dist/Exult/*.html .
+          cp -r ../../dist/Exult/images .
+          cd ..
+          zip -r ../BritanniaRelit-Windows-x64.zip "Britannia Relit"
+      - name: Keep the installer and zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: |
+            BritanniaRelit-Windows-x64-Setup.exe
+            BritanniaRelit-Windows-x64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux (x86_64)
+    # Built on Debian 11 so the AppImage runs on most distributions: it
+    # needs glibc 2.31 or newer (Ubuntu 20.04, Debian 11, RHEL and Rocky 9
+    # and later).  Built on Ubuntu 22.04 it needed 2.35.
+    runs-on: ubuntu-latest
+    container: debian:bullseye
+    steps:
+      - name: Install tools and libraries
+        run: |
+          # Debian 11 has moved to archive.debian.org.
+          rm -f /etc/apt/sources.list.d/*
+          echo "deb http://archive.debian.org/debian bullseye main" > /etc/apt/sources.list
+          echo "deb http://archive.debian.org/debian-security bullseye-security main" >> /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends ca-certificates git wget file build-essential python3 \
+            autoconf automake libtool autoconf-archive pkg-config cmake ninja-build \
+            libpng-dev zlib1g-dev libogg-dev libvorbis-dev libfreetype-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libvulkan-dev libdrm-dev \
+            libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev
+      - name: Build SDL
+        run: |
+          # Debian 11 has no SDL 3; the lighting needs 3.4's GPU renderer.
+          git clone --depth 1 -b release-3.4.18 https://github.com/libsdl-org/SDL "$RUNNER_TEMP/sdl"
+          cmake -S "$RUNNER_TEMP/sdl" -B "$RUNNER_TEMP/sdl/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_TESTS=OFF -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build "$RUNNER_TEMP/sdl/build"
+          cmake --install "$RUNNER_TEMP/sdl/build"
+          ldconfig
+      - name: Check out
+        uses: actions/checkout@v6
+      - name: Configure
+        run: |
+          autoreconf -v -i
+          # The data goes where no installed Exult keeps its own, so the
+          # game finds the AppImage's (through the data links made below).
+          ./configure --prefix=/usr --datadir=/usr/share/britannia-relit --with-optimization=normal \
+            --with-debug=no --disable-tools --disable-alsa
+      - name: Build
+        run: |
+          make -j"$(nproc)"
+          make install DESTDIR="$PWD/AppDir"
+      - name: Make the AppImage
+        run: |
+          # Exult looks for "data" beside the program it was started as:
+          # the AppImage's AppRun, or the game itself.
+          ln -s usr/share/britannia-relit/exult AppDir/data
+          ln -s ../share/britannia-relit/exult AppDir/usr/bin/data
+          test -f AppDir/data/exult.flx && test -f AppDir/data/hd_lights.txt && test -d AppDir/data/luts && test -d AppDir/data/relit_sounds && test -f AppDir/data/relitsfx.flx && test -f AppDir/data/relit_sounds/ambient/day.ogg
+          cp desktop/info.exult.exult.png britannia-relit.png
+          cat > britannia-relit.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Britannia Relit
+          Comment=Ultima VII with HD lighting (a fork of Exult)
+          Exec=exult
+          Icon=britannia-relit
+          Terminal=false
+          Categories=Game;RolePlaying;
+          EOF
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          LDAI_OUTPUT=BritanniaRelit-Linux-x86_64.AppImage ./linuxdeploy-x86_64.AppImage --appdir AppDir \
+            -e AppDir/usr/bin/exult -d britannia-relit.desktop -i britannia-relit.png --output appimage
+          ./BritanniaRelit-Linux-x86_64.AppImage --version
+          # The newest glibc it asks for (2.31 is Debian 11's).
+          objdump -T AppDir/usr/bin/exult AppDir/usr/lib/*.so* | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - name: Keep the AppImage
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-x86_64
+          path: BritanniaRelit-Linux-x86_64.AppImage
+          if-no-files-found: error
+
+  macos-intel:
+    # Always for a release (a pushed tag or a release tag filled in); otherwise only if asked for.
+    if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '' || inputs.intel_mac }}
+    uses: ./.github/workflows/mac-intel.yml
+
+  release:
+    name: Publish the release
+    needs: [macos, macos-intel, windows, linux]
+    # The Intel build may be skipped (not asked for); everything else must pass.
+    if: >-
+      ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
+      && needs.macos.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success'
+      && (needs.macos-intel.result == 'success' || needs.macos-intel.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch the builds
+        uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Publish
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: Britannia Relit ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: |
+            BritanniaRelit-macOS-*.dmg
+            BritanniaRelit-Windows-x64-Setup.exe
+            BritanniaRelit-Windows-x64.zip
+            BritanniaRelit-Linux-x86_64.AppImage

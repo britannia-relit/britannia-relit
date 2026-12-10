@@ -1,0 +1,23 @@
+# respawn.txt - Remembered defeats (respawn.h).
+#
+# Monsters slain from a monster egg stay gone for the time set in Game
+# Engine options ("Slain monsters return"). This file names the ones that
+# never return, and how long peaceful creatures stay away at most.
+#
+#   permanent <word or shape number>...   Slain for good. A word matches
+#                                         every NPC shape whose name has
+#                                         that word; a number is a shape.
+#   peaceful_days <n>                     Neutral or good creatures (deer,
+#                                         horses, townsfolk) return after
+#                                         at most n game days, even on
+#                                         "Never".
+
+[bg]
+# dragon (504), drake (505), troll (533, 861), cyclops (380, 501), hydra (381),
+# liche (354, 519), 753 stone harpie, 230 ethereal monster.
+permanent dragon drake troll cyclops hydra liche 753 230
+peaceful_days 7
+
+[si]
+permanent dragon drake troll cyclops hydra liche
+peaceful_days 7

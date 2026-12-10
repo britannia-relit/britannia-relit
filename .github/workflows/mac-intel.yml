@@ -1,0 +1,128 @@
+# Britannia Relit: the macOS build for Intel Macs, called by release.yml.
+#
+# Homebrew no longer has ready-made Intel packages of the newest libraries,
+# and builds them from source on GitHub's Intel Macs for hours.  So this
+# builds on an Apple Silicon Mac instead, for x86_64: the libraries the game
+# needs from source (a few minutes), then the game, and runs it through
+# Rosetta to check it starts.  It leaves out FluidSynth and MT-32 emulation;
+# Exult's own MIDI music still plays.
+name: macOS for Intel
+
+on:
+  workflow_call:
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "10.15"
+
+jobs:
+  macos-intel:
+    name: macOS (x86_64)
+    runs-on: macos-15
+    steps:
+      - name: Install tools
+        run: |
+          brew update
+          brew install automake autoconf-archive libtool pkg-config spirv-cross dylibbundler
+          # The game and the tests configure builds run as x86_64.
+          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+      - name: Build the libraries for x86_64
+        run: |
+          prefix="$RUNNER_TEMP/x86_64"
+          echo "X86_PREFIX=$prefix" >> "$GITHUB_ENV"
+          src="$RUNNER_TEMP/src"
+          mkdir -p "$src" "$prefix/lib/pkgconfig"
+          cmake_build() {    # name, git URL, tag, cmake options
+            git clone -q --depth 1 -b "$3" "$2" "$src/$1"
+            cmake -S "$src/$1" -B "$src/$1/build" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+              -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_PREFIX_PATH="$prefix" \
+              -DCMAKE_INSTALL_NAME_DIR="$prefix/lib" -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "${@:4}"    # Vorbis 1.3.7 predates CMake 4.
+            cmake --build "$src/$1/build" -j"$(sysctl -n hw.ncpu)"
+            cmake --install "$src/$1/build"
+          }
+          cmake_build ogg https://github.com/xiph/ogg v1.3.6 -DINSTALL_DOCS=OFF
+          cmake_build vorbis https://github.com/xiph/vorbis v1.3.7
+          cmake_build png https://github.com/pnggroup/libpng v1.6.59 -DPNG_STATIC=OFF -DPNG_TESTS=OFF \
+            -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF -DPNG_HARDWARE_OPTIMIZATIONS=OFF    # It would pick arm64's.
+          cmake_build freetype https://github.com/freetype/freetype VER-2-15-0 -DFT_DISABLE_HARFBUZZ=ON \
+            -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON -DFT_REQUIRE_ZLIB=ON
+          cmake_build sdl https://github.com/libsdl-org/SDL release-3.4.18 -DSDL_TESTS=OFF -DSDL_STATIC=OFF
+          # macOS's own zlib has no pkg-config file.
+          printf 'Name: zlib\nDescription: zlib\nVersion: 1.2.12\nLibs: -lz\nCflags:\n' > "$prefix/lib/pkgconfig/zlib.pc"
+          lipo -info "$prefix/lib/libSDL3.dylib"
+      - name: Check out
+        uses: actions/checkout@v6
+      - name: Get the Metal compiler
+        # configure finds it and the build compiles the Metal shaders ahead with it.
+        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Configure
+        run: |
+          autoreconf -v -i
+          # Only the x86_64 libraries, never Homebrew's arm64 ones.
+          export PKG_CONFIG_LIBDIR="$X86_PREFIX/lib/pkgconfig"
+          ./configure CC="clang -arch x86_64" CXX="clang++ -arch x86_64" \
+            CFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+            CXXFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+            LDFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -L$X86_PREFIX/lib" \
+            --with-optimization=normal --with-debug=no --disable-alsa --disable-timidity-midi \
+            --disable-fluidsynth --disable-mt32emu
+      - name: Build
+        run: make -j"$(sysctl -n hw.ncpu)"
+      - name: Check the Metal shaders
+        run: |
+          # The lighting needs all of them, each also compiled ahead for size
+          # (spv_to_msl.py --metallib): given only the source, AMD and Intel
+          # graphics take minutes to finish them on the first start.
+          n=$(ls imagewin/shaders/*.frag.spv.h | wc -l)
+          test "$(ls imagewin/shaders/*.frag.msl.h | wc -l)" -eq "$n"
+          test "$(grep -l '_frag_metallib\[\]' imagewin/shaders/*.frag.msl.h | wc -l)" -eq "$n"
+          echo "$n Metal shaders, all compiled"
+      - name: Make the app
+        run: |
+          make bundle
+          rm -rf "Britannia Relit.app"
+          mv Exult.app "Britannia Relit.app"
+          app="Britannia Relit.app"
+          lipo -info "$app/Contents/MacOS/exult" | grep -q 'x86_64$'
+          dylibbundler -ns -od -b -x "$app/Contents/MacOS/exult" -d "$app/Contents/Resources/lib" \
+            -p @executable_path/../Resources/lib -s "$X86_PREFIX/lib" -i /usr/lib
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          # It must need nothing from this build machine on the player's Mac.
+          if otool -L "$app/Contents/MacOS/exult" "$app/Contents/Resources/lib/"*.dylib \
+              | grep -E "$X86_PREFIX|/opt/homebrew|/usr/local"; then
+            echo "The app still uses libraries from the build machine"
+            exit 1
+          fi
+          arch -x86_64 "$app/Contents/MacOS/exult" --version
+      - name: Make the disk image
+        run: |
+          mkdir dmg
+          cp -R "Britannia Relit.app" dmg/
+          ln -s /Applications dmg/Applications
+          cp COPYING dmg/License.txt
+          cat > "dmg/Read Me.txt" <<'EOF'
+          Britannia Relit, a fork of Exult with HD lighting.  This one is for
+          Macs with an Intel processor; for Apple Silicon (M1 and later),
+          take the arm64 disk image.
+
+          To install, drag "Britannia Relit" onto Applications.
+
+          The app isn't signed by Apple, so the first time macOS will say it
+          can't check it.  Open it once anyway: in System Settings, Privacy &
+          Security, click "Open Anyway" next to Britannia Relit (on older
+          macOS, right-click the app and choose Open).
+
+          You need your own copy of Ultima VII.  Put the games where Exult
+          looks for them; see the ReadMe on https://exult.info/docs.html
+          (section 2.3, "Default game folders on macOS").
+          EOF
+          hdiutil create -volname "Britannia Relit" -srcfolder dmg -format UDZO -ov \
+            BritanniaRelit-macOS-x86_64.dmg
+      - name: Keep the disk image
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-x86_64
+          path: BritanniaRelit-macOS-x86_64.dmg
+          if-no-files-found: error

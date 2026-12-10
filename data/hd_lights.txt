@@ -1,0 +1,599 @@
+# Copyright (C) 2026  Britannia Relit
+#
+# This program is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the Free
+# Software Foundation; either version 2 of the License, or (at your option)
+# any later version.  It is distributed WITHOUT ANY WARRANTY; see the GNU
+# General Public License for more details.
+#
+# hd_lights.txt - What the true-colour lighting needs to know about objects:
+# which give off light, in what colour, and what kind of surface they have.
+#
+# Lines after [bg] are for Black Gate (and Forge of Virtue), after [si] for
+# Serpent Isle.  Anything after '#' is a comment.
+#
+# light <shape> <frame> <brightness> <colour> <flicker> <height>
+#   frame       Frame number, or * for every frame not listed on its own line.
+#   brightness  On the game's own scale (candle 1, torch 5, lamp 7), or - to
+#               use the game's value.  0 turns a light off.
+#   colour      #rrggbb.
+#   flicker     0 = steady, 1 = like an open flame, 1.2 = a big open fire
+#               that throws sparks.
+#   height      Where the light sits in the object: 0 = bottom, 1 = top.
+#
+# Objects the game itself treats as light sources but that aren't listed
+# here shine like a torch.
+#
+# joined <shape> ...    Connected terrain: light the top continuously,
+#                       without separate rounded box edges at each join.
+# height <shape> <lifts>  Light the shape as this many lifts tall: its art
+#                       is lower and more open than its box.  (The mining
+#                       machine's box reaches the mines' ceiling: lit as a
+#                       block that tall, its top was in the rock above and
+#                       above a torch, and the whole machine went black.)
+# flat <shape> ...      Pieces that make one level thing (a bench, seats in
+#                       a row): lit as one flat top, as roofs are.  Their
+#                       art runs on over the next piece's box, so the box's
+#                       side showed as a groove between them.
+# dunes <shape> ...     Desert ground: deep in it (a few tiles from any
+#                       other), the land has dunes (terrain.h).
+# paved <shape> ...     Paved ground (streets, squares, docks): the land is
+#                       kept level on it and round it, as round buildings
+#                       (terrain.h), so a town's streets never climb hills.
+# solid_shade <shape> <frames|*>  Its shadow falls whole, not dappled
+#                       through gaps between leaves as trees' do: palms,
+#                       cacti, desert plants (frames comma-separated).
+# surf <shape> ...      Coastal surf: use frame 0 as a stable shoreline
+#                       when HD water supplies the waves and beach wash.
+# river <map> <speed> <radius> <x y> <x y> ...
+#                       Centreline ordered downstream (tile coordinates).
+#                       Speed: world pixels/second, radius: tiles either
+#                       side. Only water pixels receive the current.
+#
+# sprite <sprite> <brightness> [<colour> [<flicker>]]
+#                       Light from an effect (sprites.vga: explosions, spells).
+#                       Effects shine by default, with brightness and colour
+#                       taken from their bright pixels; brightness or colour
+#                       given as - or auto keeps that, and 0 turns it off.
+#
+# window <shape> <frames>
+#                       Windows that glow warm at night when a light is lit
+#                       near them inside (frames: * or a list like 0,1,3).
+#
+# magic <shape> <colour|own> <strength> [style]
+#                       A magical object.  Strength 1-3.  Styles: aura (an
+#                       enchanted item: glows in its colour, lights its
+#                       surroundings a little, and motes drift up from it),
+#                       portal (moongates), energy, poison and sleep (fields),
+#                       rift (the Black Gate: dark energy crawling in black).
+#
+# spell <sprite> ...    Spell effects (sprites.vga): motes of their colour
+#                       drift up from them.
+#
+# smoke <shape> ...     Smoke rises from the top of these (chimneys).
+#
+# fire <shape> ...      Smoke rises from these open fires when they're out
+#                       of doors (not under a roof or a chimney hood).
+#
+# hearth <shape> ...    Smoke rises from the roof above these (fireplaces,
+#                       stoves), while the roof is showing.
+#
+# daylight <shape> ... Windows and the like that let daylight into a room
+#                       (whatever their state: open, shut, shuttered).
+#
+# shut <shape> ...      Of those, the shut ones (closed shutters): only 30%
+#                       of the daylight gets in through them.
+#
+# daylight_frames <shape> <frames>
+#                       Only these frames let daylight in (walls whose
+#                       open frames are lattices or rails).
+#
+# glass <shape> ...     Glass things (flasks, bottles): drawn see-through,
+#                       the glass mostly clear, its contents less so.
+#
+# gold <shape> ...      Gold (coins, nuggets, bars): it has a warm metal
+#                       sheen, and here and there a glint flashes off it
+#                       in the sun or the lamplight, a little star.
+#
+# dusty <shape> ...     Things found in dusty places (cobwebs, bones,
+#                       coffins): sunbeams near them are streakier and
+#                       full of dust.
+#
+# bare <shape> ...      Nothing settles on these (snow): flags, banners,
+#                       hanging signs.
+#
+# dusted <shape> ...    Snow only dusts these (small things on the ground,
+#                       and ground tiles with stones in): they still show.
+#
+# laden <shape> ...     Snow lies thick on these (pines): on every tier of
+#                       their branches.
+#
+# fountain <shape> ...  Fountains: a jet of water rises from the middle.
+#
+# sunlit <shape> ...    Windows the sun shines through, casting pools of
+#                       light (coloured, for stained glass) on the floor.
+#
+# hide <shape> ...      Objects the lighting draws in its own way, so they
+#                       aren't painted (such as the surf along coasts).
+#
+# swarm <shape> ...     Swarms of insects (monsters): a cloud of specks,
+#                       casting no shadow and leaving no footprints.
+#
+# sway <shape> ...      Lanterns that sway in the wind: their light swings a
+#                       little (more in a gale, hardly at all under a roof)
+#                       and breathes softly instead of flickering.
+#
+# dragon <shape> ...    Dragons: the fire within shows.  Their eyes (the
+#                       only green in the art) burn, the gold plates of the
+#                       belly glow like a furnace door with each breath,
+#                       the mouth smoulders (an ember light, embers and a
+#                       thin dark smoke drifting from it, flames licking
+#                       out when it's roused to attack) and the tips of the
+#                       scales glimmer in the light.  Asleep (lying down,
+#                       eyes shut) it only smoulders.
+# drake <shape> ...     The green dragons: the same fire within, but their
+#                       eyes burn crimson and the red of their bellies
+#                       glows.
+#
+# rounded <word> ...    Objects with one of these words in their name are
+#                       shaded as rounded volumes (trees, bushes).
+# stony <word> ...      Likewise, but solid as stone (rocks, mountains):
+#                       their shadows aren't dappled, as leaves' are.
+# roof <word> ...       Objects with one of these words in their name are roofs.
+# material <shape>[:<frame>] <solid|rounded|stone|roof|water|swamp|forest|grass|sand|track|void|polished|cave>
+#                       (forest: a tree; rounded, and mist gathers in
+#                       dense woods; grass: grassy ground, grows blades;
+#                       sand: sand, dirt, mud: footprints and dust;
+#                       track: a road's ruts: as sand, and in a frost
+#                       the puddles in them freeze over;
+#                       cave: a cave's rock walls, wet with water seeping
+#                       down them, crystals glinting in them by torchlight)
+#                       Set one shape's surface kind directly.
+
+[bg]
+# Candles, candelabras and lanterns.
+light  338  *  4  #ffb868  0.5  0.9     # Candles, candlesticks (the game says 2: dim).
+# Lit street lamps (their light sways and breathes: 'sway' below).
+light  526  *  -  #ffc474  0.0  0.85
+sway   526
+# The pool of light a lamp post lays on the ground (the game puts it there
+# with the lamp, 3 tiles south-east of it): the lamp lights the ground
+# itself.  Painted, the pool's translucent disc, and as a light of its own
+# down on the ground, made a second, hard-edged circle round the post.
+light  440  *  0  #fff0d0  0.0  0.5
+hide   440
+# Wall sconces and torches.
+light  435  *  4  #ffa050  0.8  0.9
+light  701  *  -  #ff9a45  1.0  0.8
+# Open fires.
+light  442  *  6  #ff8a3a  1.2  0.4     # Fireplace (the game says 1).
+light  739  *  -  #ff8a3a  1.2  1.0     # Firepit.  (The flames rise above
+light  825  *  -  #ff8030  1.2  1.0     # Campfire.   the ring of stones.)
+light  825  0  0  #ff8030  0.0  1.0     # Campfire, burnt out.
+light  782  *  -  #ff8a3a  1.0  0.3     # Flaming oil.
+light  895  *  4  #ff7a30  1.0  0.3     # Fire field.
+# Kitchens and workshops.
+light  831  *  -  #ff9040  0.6  0.5     # Baking hearth.
+light  664  1  3  #ff8a40  0.6  0.4     # Stove, lit.
+light  872  1  3  #ff8a40  0.6  0.4     # Stove, lit.
+light  307  1  -  #8ab4ff  0.4  0.8     # Laboratory burner.
+light  668  *  -  #ff6a2a  0.2  0.5     # Sword blank, glowing hot.
+# Weapons.
+light  551  *  -  #ff7a30  0.6  0.5     # Fire sword.
+light  553  *  -  #ff6a2a  0.6  0.5     # Firedoom staff.
+light  549  *  -  #9ab8ff  0.3  0.5     # Lightning whip.
+# Magic.
+light  157  *  4  #ff5a48  0.1  0.5     # Red moongate.
+light  779  *  4  #ff5a48  0.1  0.5     # Red moongate.
+light  776  *  4  #5a8aff  0.1  0.5     # Blue moongate.
+light  777  *  4  #5a8aff  0.1  0.5     # Blue moongate.
+light  768  *  3  #a080ff  0.3  0.5     # Energy field.
+light  848  *  -  #a0c0ff  0.0  0.5     # Mirror (Forge of Virtue).
+light  179  *  -  #c8d8ff  0.0  0.5     # Lightning.
+light  198  *  -  #fff4e0  0.0  0.5     # Light spell.
+
+# Effects that aren't lights: clouds, fog, smoke, blood, the map.
+sprite   2   0
+sprite   3   0
+sprite   9   0
+sprite   10  0
+sprite   11  0
+sprite   22  0
+# The lightning bolt lights up everything.
+sprite   17  8  #c8d8ff  0
+# A dragon's breath (shape 857, flung as a projectile): a ball of fire.
+sprite   857 7  #ff8a30  1.2
+
+# Spells: rings, sparkles, starbursts, vortices.
+spell    7 8 12 13 15 16 18 19 21 23
+
+# Trees: in dense woods, mist hangs between them, with shafts of sun
+# through the gaps in the canopy.
+material 181 forest
+material 306 forest          # Evergreens.
+material 185 forest
+material 310 forest
+material 325 forest
+material 326 forest
+material 327 forest
+material 328 forest
+material 332 forest
+material 453 forest
+material 631 forest
+material 643 forest
+material 670 forest
+material 674 forest
+material 683 forest
+material 783 forest
+material 932 forest
+
+# Grass: blades of grass grow from the green of these tiles (grass,
+# sandy grass, rocky grass, grassy mud).
+material 4 grass
+material 31 grass
+material 32 grass
+material 33 grass
+material 34 grass
+material 35 grass
+material 36 grass
+material 37 grass
+material 38 grass
+material 39 grass
+material 40 grass
+material 41 grass
+material 42 grass
+material 43 grass
+material 44 grass
+material 45 grass
+material 66 grass
+material 146 grass
+material 147 grass
+material 148 grass
+material 28 grass
+material 118 grass
+material 119 grass
+material 120 grass
+material 121 grass
+material 122 grass
+material 123 grass
+material 124 grass
+material 125 grass
+material 126 grass
+material 127 grass
+material 128 grass
+material 129 grass
+material 130 grass
+material 131 grass
+material 132 grass
+material 133 grass
+material 46 grass
+material 134 grass
+material 135 grass
+material 136 grass
+material 137 grass
+material 138 grass
+material 139 grass
+material 140 grass
+material 141 grass
+material 142 grass
+material 143 grass
+material 144 grass
+material 145 grass
+
+# Sand, dirt, ruts and mud: footprints show in it, and walking kicks up
+# dust where it's dry.  (The roads' ruts: in a frost, puddles in them
+# freeze over.  Not plain dirt: that's the forest floor too.)
+material 10 sand
+material 16 track
+# (The desert's sand and sandy ground: dunes, deep in it.  Not dirt or mud.)
+dunes    10 111
+# (Carpet, sidewalk, planking, tile, stone floor, cobblestone: towns' ground,
+# kept level.  Not the ruts: country roads go over the hills.)
+paved    0 1 17 18 21 24 27 47
+
+# Palms (the tree's last three frames), cacti and the spiky desert plants,
+# and the round cacti: their shadows fall whole, not dappled as leaves'.
+solid_shade  453  6,7,8
+solid_shade  669  *
+solid_shade  817  *
+material 23 sand
+material 25 track
+material 111 sand
+material 149 sand
+
+# The ether: the starry void round the Time Lord's prison.  (Frame 4 is
+# plain black, as used inside mountains too: the nebula is only drawn
+# when there are stars in view.)
+material 48 void
+
+# Caves' rock walls: grey cavern rock and brown earth walls.  (Not the
+# earth walls' smooth, dressed frames, nor the hives' honeycomb ones.)
+material 279 cave
+material 389 cave
+material 390 cave
+material 391 cave
+material 531 cave
+material 905 cave
+material 924 cave
+material 925 cave
+material 928 cave
+material 393 cave
+material 939 cave
+material 940 cave
+material 943 cave
+material 953 cave
+material 972 cave
+material 980 cave
+material 393:8 solid
+material 393:9 solid
+material 393:14 solid
+material 939:4 solid
+material 939:5 solid
+material 940:6 solid
+material 940:7 solid
+material 943:4 solid
+material 943:5 solid
+material 943:6 solid
+material 953:4 solid
+material 953:5 solid
+material 972:4 solid
+material 972:5 solid
+material 980:4 solid
+material 980:5 solid
+material 980:6 solid
+
+# Polished floors (stone, tiles): lamps and candles are mirrored in them,
+# softly.
+material 18 polished
+material 21 polished
+material 189 polished
+material 193 polished
+material 367 polished
+material 368 polished
+material 369 polished
+material 370 polished
+material 1014 polished
+material 1016 polished
+
+# Swamp: boggy ground with pools of murky water (no surf), wet and dark,
+# with a greenish haze over it.
+material 22 swamp
+material 113 swamp
+material 114 swamp
+material 115 swamp
+material 116 swamp
+material 117 swamp
+material 8:9 swamp           # Swamp-water tiles.
+material 8:10 swamp
+material 334 swamp           # The swamp's bubbling patches.
+material 335 swamp
+
+# Ground tiles that are partly water: river banks, fords and springs.
+# (Which pixels are water is decided by their colour.)
+# River deltas: pieces laid over the ground, part sea, part shore (the
+# game doesn't call them water, as it does the surf).  Animated like the
+# surf, the sea washing up the sand and back: drawn still, as the surf is,
+# the new water's waves washing.
+surf 256 419 516 610 926 927 930 938
+material 256 water
+material 419 water
+material 516 water
+material 610 water
+material 926 water
+material 927 water
+material 930 water
+material 938 water
+material 7 water
+material 13 water
+material 14 water
+material 15 water
+material 29 water
+material 84 water
+material 112 water
+material 85 water
+material 86 water
+material 87 water
+material 88 water
+material 89 water
+material 90 water
+material 91 water
+material 92 water
+material 93 water
+material 94 water
+material 95 water
+material 96 water
+material 97 water
+material 98 water
+material 99 water
+material 100 water
+material 101 water
+material 102 water
+material 103 water
+material 104 water
+material 105 water
+material 106 water
+material 107 water
+material 108 water
+material 109 water
+
+# Water wheels: the water pouring off them.
+material 934 water
+material 941 water
+material 942 water
+material 951 water
+
+# River and pond water pieces, and water in troughs and pools.
+# Flow guides cross bridges and fords where the ground art interrupts the
+# stream. Broad lakes and the sea have no guide and keep their own waves.
+# Northern mill stream into Lock Lake.
+river 0 7 12 1624 536 1624 522 1640 508 1640 460 1666 460 1680 458 1688 468 1688 485 1704 494 1704 540 1690 552 1672 573 1672 593 1655 604 1655 628 1640 636 1640 657 1624 668 1624 709 1608 716 1600 729 1580 743 1575 772 1560 780 1560 804 1544 810 1544 836 1528 844 1528 863 1512 872 1512 932 1538 937 1546 950 1560 958 1560 980 1520 980 1510 966 1480 966 1480 1006 1504 1016 1504 1035 1544 1050 1544 1110 1536 1130
+# Britain: small feeder, ford and estuary.
+river 0 6 9 1204 1232 1190 1244 1178 1250 1174 1284 1116 1284 1098 1300 1095 1320 1095 1348 1100 1374 1100 1390
+# Western river: from the inland lake north-west towards the sea.
+river 0 6 12 610 1054 584 1048 570 1032 550 1026 538 1008 516 1010 496 1000 488 1004 488 1032 450 1032 438 1016 425 1010 425 970 438 959 456 950 456 899 474 878 488 872 488 847 458 840 456 808 451 785 435 778 430 760
+# Southern tributary into Lock Lake.
+river 0 5 9 1544 1380 1538 1368 1528 1364 1528 1324 1512 1312 1512 1278 1528 1268 1528 1250 1512 1220
+material 8 water
+material 794 water
+material 719 water
+material 741 water
+material 893 water
+
+# Surf along the coasts: part of the water.
+surf 612 613 632 699 736 737 751 808 834 875 907 911 918 1012 1020 1022
+material 612 water
+material 613 water
+material 632 water
+material 699 water
+material 736 water
+material 737 water
+material 751 water
+material 808 water
+material 834 water
+material 875 water
+material 907 water
+material 911 water
+material 918 water
+material 1012 water
+material 1020 water
+material 1022 water
+
+# Fountains.
+fountain 893
+
+# Smoke: chimneys and open fires.  (Not from the roofs over ovens and
+# hearths: without a chimney it would seem to come through the roof.)
+smoke    439 982
+fire     825 739
+
+# Glass: potions, bottles, vials, glassware, hourglasses.
+glass    340 616 754 682 839
+
+# Gold: coins, nuggets, bars.
+gold     644 645 646
+
+# Magic weapons and armour.
+magic    547  #6fb4ff  2              # Magic sword.
+magic    707  #c060ff  3              # The Black Sword.
+magic    604  #d8f4ff  2              # Glass Sword.
+magic    552  #7fc8ff  2              # Magic axe.
+magic    550  #7fc8ff  1              # Magic boomerang.
+magic    606  #70ff9a  2              # Magic bow.
+magic    556  #8fd0ff  1              # Magic arrows.
+magic    559  #ff7ad0  2              # Magebane.
+magic    562  #b0ff70  2              # The Death Scythe.
+magic    383  #9ec8ff  1              # Magic helm.
+magic    663  #9ec8ff  1              # Magic shield.
+magic    666  #9ec8ff  1              # Magic armour.
+magic    686  #9ec8ff  1              # Magic leggings.
+magic    835  #9ec8ff  1              # Magic gauntlets.
+magic    843  #9ec8ff  1              # Magic gorget.
+# Wands and staves.
+magic    629  #a8c8ff  2              # Lightning wand.
+magic    792  #e0a0ff  2              # Magician's Wand.
+magic    771  #a0ffe0  3              # Rudyom's Wand.
+# Rings, crystals and orbs.
+magic    296  #c090ff  1              # Ring of invisibility.
+magic    297  #ffd070  1              # Ring of protection.
+magic    298  #80ff90  1              # Ring of regeneration.
+magic    759  #ffffff  2              # Ethereal ring.
+magic    729  #90e8ff  2              # Crystal ball.
+magic    746  #d0f0ff  3              # The Orrery Crystal.
+magic    785  #a0a0ff  3              # Orb of the Moons.
+magic    761  #ffd890  1              # Spellbooks.
+magic    548  #ff9a5a  2              # Hoe of Destruction.
+magic    553  #ff7a3a  2              # Firedoom staff.
+magic    630  #ff8a48  2              # Fire wand.
+magic    417  #8fd0ff  1              # Magic bolts.
+magic    786  own      3              # The Vortex Cube.
+magic    877  own      1              # Runes of virtue.
+magic    968  own      2              # Enclosed prisms.
+# Moongates.
+magic    776  own      3  portal
+magic    777  own      3  portal
+magic    157  own      3  portal
+magic    779  own      3  portal
+# Fields.
+magic    305  #a01850  2  rift        # The Black Gate.
+magic    168  own      2              # Beams of light (round its dais).
+magic    1021 own      1              # The time barrier.
+magic    768  #9ab8ff  2  energy      # Energy field.
+magic    900  #60ff50  2  poison      # Poison field.
+magic    902  #c080ff  2  sleep       # Sleep field.
+magic    234  own      1      # Sphere Generators.
+magic    235  own      1
+magic    236  own      1
+magic    237  own      1
+magic    238  own      1      # Cube Generators.
+magic    239  own      1
+magic    240  own      1
+magic    241  own      1
+magic    242  own      1      # Tetrahedron Generators.
+magic    243  own      1
+magic    244  own      1
+magic    245  own      1
+
+# Dusty places: cobwebs, skeletons and bones, bodies, coffins and tombs, dust.
+dusty    667 528 418 400 414 762 778 892 507 715 1011 209 224
+
+# No snow on flags, banners and hanging signs (cloth, and thin poles).
+bare     222 232 248 286 361
+# Nor on the mountains (their rock faces are steep, though drawn flat).
+bare     180 182 183 195 196 197 324 395 396 931 959 969 983
+# The same range is assembled from both shallow tops and tall edge pieces.
+joined   180 182 183 195 196 197 324 395 396 931 959 969 983
+# Cave doors are the rock round a cave's mouth: part of the range.  (Lit
+# as a box of their own, a lift lower than the range's top, they showed a
+# hard shadowed edge down the rock beside the mouth.)
+bare     694
+joined   694
+# Only a dusting on weeds, cattails, stones and bones lying about.
+dusted   314 323 331 203 46 418
+# Pines hold the snow on their branches.
+laden    306
+# Benches and seats are made of one-tile pieces whose art runs together.
+flat     292 897
+# The flying carpet: one cloth, laid in one-tile pieces.
+flat     840
+# The mining machine (5 lifts tall, as the mines are): lit as a squat one.
+height   410 2
+# Insects and bees: clouds of specks, not something standing there.
+swarm    517 494
+# Dragons: fire within.
+dragon   504
+drake    505
+
+# Sunlight through stained glass and windows.
+sunlit   508 512 438 732
+# Daylight into rooms: windows, shutters (closed 290 291, open 322 372),
+# glass walls.
+daylight 438 732 508 512 290 291 322 372 373 832 833 841 996 1005 1007 1019
+shut     290 291
+# Open log walls (lattices) and rails: as open as a window.
+daylight_frames  254  0,1
+daylight_frames  350  1,2
+daylight_frames  374  3
+daylight_frames  358  3
+daylight_frames  497  0,1,2,3,4,5
+
+# Glazed and leaded windows, and stained glass.
+window   438  0,1,3,4,5,6,7
+window   732  0,1,3,4,5
+window   508  *
+window   512  *
+
+rounded  tree bush plant shrub fern flower hay cactus mushroom
+rounded  vine reed stump haystack
+stony    rock boulder mountain stalagmite
+roof     roof
+# Thatch roof pieces with no name (cabins): roofs.
+material 161 roof
+material 162 roof
+
+[si]
+# (Serpent Isle's shape numbers differ from Black Gate's; its light sources
+# use the defaults until they are listed here.)
+rounded  tree bush plant shrub fern flower hay cactus mushroom
+rounded  vine reed stump haystack
+stony    rock boulder mountain stalagmite
+roof     roof

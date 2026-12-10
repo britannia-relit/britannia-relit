@@ -1,0 +1,26 @@
+name: ci-ios
+
+# Britannia Relit: Exult's upstream workflow, run by hand only so that it
+# doesn't spend this repository's Actions minutes on every push.
+on:
+  workflow_dispatch:
+
+jobs:
+  ci-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+      - name: Build
+        run: |
+          xcodebuild build -scheme git_clone_release_dependencies -project ./ios/Exult.xcodeproj CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED="NO" CODE_SIGN_ENTITLEMENTS="" CODE_SIGNING_ALLOWED="NO"
+  notify:
+    if: ${{ always() }}
+    needs:
+      - ci-ios
+    uses: ./.github/workflows/notify.yml
+    with:
+      build_name: "The Exult iOS build"
+      build_result: ${{ needs.ci-ios.result }}
+    secrets:
+      DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}

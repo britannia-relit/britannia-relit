@@ -1,0 +1,19 @@
+name: Format check
+
+# Britannia Relit: Exult's upstream workflow, run by hand only so that it
+# doesn't spend this repository's Actions minutes on every push.
+on:
+  workflow_dispatch:
+
+jobs:
+  clang-format-check:
+    name: Clang-Format Check (informational)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Clang-Format
+        uses: jidicula/clang-format-action@v4.18.0
+        with:
+          clang-format-version: 19
+        continue-on-error: true

@@ -1,0 +1,19 @@
+name: released
+
+# Britannia Relit: Exult's upstream workflow, run by hand only so that it
+# doesn't spend this repository's Actions minutes on every push.
+on:
+  workflow_dispatch:
+
+jobs:
+  virustotal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: VirusTotal Scan
+        uses: crazy-max/ghaction-virustotal@v5
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          github_token: ${{ github.token }}
+          update_release_body: true
+          files: |
+            .exe$

@@ -1,0 +1,22 @@
+{
+  "name": "exult-studio",
+  "version-semver": "1.11.0-git",
+  "$Comment": "Only specifying package versions if there is a problem with the latest just use latest of all of them",
+  "dependencies": [
+    "libpng",
+    "zlib",
+    "libxml2",
+    "glib",
+    "pango",
+    "harfbuzz",
+    "cairo",
+    "atk",
+    "gtk3",
+    "freetype",
+    "icu",
+    "gdk-pixbuf",
+    "getopt-win32",
+    "dirent"
+  ],
+  "builtin-baseline": "39344dff01c5a5a0134caf2624cdd492f05d30ea"
+}

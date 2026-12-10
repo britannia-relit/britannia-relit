@@ -1,0 +1,19 @@
+{
+  "name": "exult",
+  "version-semver": "1.11.0-git",
+  "$Comment": "Not specifying versions of the dependencies, just use the baseline versions",
+  "dependencies": [
+    "libpng",
+    {
+      "name": "sdl3",
+      "features": [ "vulkan" ]
+    },
+    "zlib",
+    "libogg",
+    "libvorbis",
+    "libmt32emu",
+    "fluidsynth",
+    "dirent"
+  ],
+  "builtin-baseline": "39344dff01c5a5a0134caf2624cdd492f05d30ea"
+}

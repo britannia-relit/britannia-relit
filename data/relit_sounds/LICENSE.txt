@@ -1,0 +1,9 @@
+Britannia Relit sounds (this folder, and data/relitsfx.flx: the game's
+sound effects as Britannia Relit plays them, with nothing from the 1992 game)
+
+These sound files were generated with MMAudio (https://github.com/hkchengrex/MMAudio),
+whose model checkpoints are released under CC-BY-NC 4.0.  They are licensed
+under the Creative Commons Attribution-NonCommercial 4.0 International licence
+(https://creativecommons.org/licenses/by-nc/4.0/), not under the GPL that
+covers the program: you may share and adapt them, with credit, but not for
+commercial purposes.
