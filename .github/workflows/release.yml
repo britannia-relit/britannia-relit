@@ -27,79 +27,10 @@ permissions:
 
 jobs:
   macos:
-    name: macOS (arm64)
-    runs-on: macos-15
-    steps:
-      - name: Install tools and libraries
-        run: |
-          brew update
-          brew install automake autoconf-archive libtool pkg-config libpng libogg libvorbis freetype \
-            fluid-synth mt32emu sdl3 spirv-cross dylibbundler
-          echo "SDL $(pkg-config --modversion sdl3)"
-      - name: Check out
-        uses: actions/checkout@v6
-      - name: Get the Metal compiler
-        # configure finds it and the build compiles the Metal shaders ahead with it.
-        run: xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
-      - name: Configure
-        run: |
-          autoreconf -v -i
-          ./configure --with-optimization=normal --with-debug=no --disable-alsa --disable-timidity-midi
-      - name: Build
-        run: make -j"$(sysctl -n hw.ncpu)"
-      - name: Check the Metal shaders
-        run: |
-          # The lighting needs all of them, each also compiled ahead for size
-          # (spv_to_msl.py --metallib): given only the source, AMD and Intel
-          # graphics take minutes to finish them on the first start.
-          n=$(ls imagewin/shaders/*.frag.spv.h | wc -l)
-          test "$(ls imagewin/shaders/*.frag.msl.h | wc -l)" -eq "$n"
-          test "$(grep -l '_frag_metallib\[\]' imagewin/shaders/*.frag.msl.h | wc -l)" -eq "$n"
-          echo "$n Metal shaders, all compiled"
-      - name: Make the app
-        run: |
-          make bundle bundle_shared
-          rm -rf "Britannia Relit.app"
-          mv Exult.app "Britannia Relit.app"
-          # dylibbundler rewrote the libraries, so sign it all again (ad hoc:
-          # Apple Silicon runs nothing unsigned).
-          codesign --force --deep --sign - "Britannia Relit.app"
-          codesign --verify --deep --strict "Britannia Relit.app"
-          # It must not need anything from Homebrew on the player's Mac.
-          if otool -L "Britannia Relit.app/Contents/MacOS/exult" "Britannia Relit.app/Contents/Resources/lib/"*.dylib \
-              | grep -E '/opt/homebrew|/usr/local'; then
-            echo "The app still uses Homebrew's libraries"
-            exit 1
-          fi
-          "Britannia Relit.app/Contents/MacOS/exult" --version
-      - name: Make the disk image
-        run: |
-          mkdir dmg
-          cp -R "Britannia Relit.app" dmg/
-          ln -s /Applications dmg/Applications
-          cp COPYING dmg/License.txt
-          cat > "dmg/Read Me.txt" <<'EOF'
-          Britannia Relit, a fork of Exult with HD lighting.
-
-          To install, drag "Britannia Relit" onto Applications.
-
-          The app isn't signed by Apple, so the first time macOS will say it
-          can't check it.  Open it once anyway: in System Settings, Privacy &
-          Security, click "Open Anyway" next to Britannia Relit (on older
-          macOS, right-click the app and choose Open).
-
-          You need your own copy of Ultima VII.  Put the games where Exult
-          looks for them; see the ReadMe on https://exult.info/docs.html
-          (section 2.3, "Default game folders on macOS").
-          EOF
-          hdiutil create -volname "Britannia Relit" -srcfolder dmg -format UDZO -ov \
-            BritanniaRelit-macOS-arm64.dmg
-      - name: Keep the disk image
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-arm64
-          path: BritanniaRelit-macOS-arm64.dmg
-          if-no-files-found: error
+    # Apple Silicon.
+    uses: ./.github/workflows/mac.yml
+    with:
+      arch: arm64
 
   windows:
     name: Windows (x64)
@@ -231,7 +162,9 @@ jobs:
   macos-intel:
     # Always for a release (a pushed tag or a release tag filled in); otherwise only if asked for.
     if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '' || inputs.intel_mac }}
-    uses: ./.github/workflows/mac-intel.yml
+    uses: ./.github/workflows/mac.yml
+    with:
+      arch: x86_64
 
   release:
     name: Publish the release

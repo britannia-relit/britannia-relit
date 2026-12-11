@@ -1,40 +1,49 @@
-# Britannia Relit: the macOS build for Intel Macs, called by release.yml.
+# Britannia Relit: the macOS builds, called by release.yml, one for each kind
+# of Mac: arm64 (Apple Silicon) and x86_64 (Intel).
 #
-# Homebrew no longer has ready-made Intel packages of the newest libraries,
-# and builds them from source on GitHub's Intel Macs for hours.  So this
-# builds on an Apple Silicon Mac instead, for x86_64: the libraries the game
-# needs from source (a few minutes), then the game, and runs it through
-# Rosetta to check it starts.  It leaves out FluidSynth and MT-32 emulation;
-# Exult's own MIDI music still plays.
-name: macOS for Intel
+# Homebrew's ready-made libraries only run on the macOS of the machine that
+# built them (macOS 15 on GitHub's Macs), and it has no Intel packages of the
+# newest ones.  So this builds the libraries the game needs from source (a
+# few minutes) for an older macOS: 11 for Apple Silicon (the first that runs
+# on it), 10.15 for Intel.  Both build on an Apple Silicon Mac; the Intel one
+# runs through Rosetta to check it starts.  They leave out FluidSynth and
+# MT-32 emulation; Exult's own MIDI music still plays.
+name: macOS
 
 on:
   workflow_call:
-
-env:
-  MACOSX_DEPLOYMENT_TARGET: "10.15"
+    inputs:
+      arch:
+        description: "arm64 or x86_64"
+        type: string
+        required: true
 
 jobs:
-  macos-intel:
-    name: macOS (x86_64)
+  macos:
+    name: macOS (${{ inputs.arch }})
     runs-on: macos-15
+    env:
+      ARCH: ${{ inputs.arch }}
+      MACOSX_DEPLOYMENT_TARGET: ${{ inputs.arch == 'arm64' && '11.0' || '10.15' }}
     steps:
       - name: Install tools
         run: |
           brew update
           brew install automake autoconf-archive libtool pkg-config spirv-cross dylibbundler
-          # The game and the tests configure builds run as x86_64.
-          arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
-      - name: Build the libraries for x86_64
+          # The Intel game and its configure tests run as x86_64.
+          if [ "$ARCH" = x86_64 ]; then
+            arch -x86_64 /usr/bin/true || softwareupdate --install-rosetta --agree-to-license
+          fi
+      - name: Build the libraries
         run: |
-          prefix="$RUNNER_TEMP/x86_64"
-          echo "X86_PREFIX=$prefix" >> "$GITHUB_ENV"
+          prefix="$RUNNER_TEMP/libs-$ARCH"
+          echo "LIB_PREFIX=$prefix" >> "$GITHUB_ENV"
           src="$RUNNER_TEMP/src"
           mkdir -p "$src" "$prefix/lib/pkgconfig"
           cmake_build() {    # name, git URL, tag, cmake options
             git clone -q --depth 1 -b "$3" "$2" "$src/$1"
             cmake -S "$src/$1" -B "$src/$1/build" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+              -DCMAKE_OSX_ARCHITECTURES="$ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
               -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_PREFIX_PATH="$prefix" \
               -DCMAKE_INSTALL_NAME_DIR="$prefix/lib" -DBUILD_SHARED_LIBS=ON \
               -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "${@:4}"    # Vorbis 1.3.7 predates CMake 4.
@@ -44,7 +53,7 @@ jobs:
           cmake_build ogg https://github.com/xiph/ogg v1.3.6 -DINSTALL_DOCS=OFF
           cmake_build vorbis https://github.com/xiph/vorbis v1.3.7
           cmake_build png https://github.com/pnggroup/libpng v1.6.59 -DPNG_STATIC=OFF -DPNG_TESTS=OFF \
-            -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF -DPNG_HARDWARE_OPTIMIZATIONS=OFF    # It would pick arm64's.
+            -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF -DPNG_HARDWARE_OPTIMIZATIONS=OFF    # x86_64 would pick arm64's.
           cmake_build freetype https://github.com/freetype/freetype VER-2-15-0 -DFT_DISABLE_HARFBUZZ=ON \
             -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON -DFT_REQUIRE_ZLIB=ON
           cmake_build sdl https://github.com/libsdl-org/SDL release-3.4.18 -DSDL_TESTS=OFF -DSDL_STATIC=OFF
@@ -59,12 +68,12 @@ jobs:
       - name: Configure
         run: |
           autoreconf -v -i
-          # Only the x86_64 libraries, never Homebrew's arm64 ones.
-          export PKG_CONFIG_LIBDIR="$X86_PREFIX/lib/pkgconfig"
-          ./configure CC="clang -arch x86_64" CXX="clang++ -arch x86_64" \
+          # Only the libraries built above, never Homebrew's.
+          export PKG_CONFIG_LIBDIR="$LIB_PREFIX/lib/pkgconfig"
+          ./configure CC="clang -arch $ARCH" CXX="clang++ -arch $ARCH" \
             CFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
             CXXFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
-            LDFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -L$X86_PREFIX/lib" \
+            LDFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -L$LIB_PREFIX/lib" \
             --with-optimization=normal --with-debug=no --disable-alsa --disable-timidity-midi \
             --disable-fluidsynth --disable-mt32emu
       - name: Build
@@ -84,28 +93,54 @@ jobs:
           rm -rf "Britannia Relit.app"
           mv Exult.app "Britannia Relit.app"
           app="Britannia Relit.app"
-          lipo -info "$app/Contents/MacOS/exult" | grep -q 'x86_64$'
+          lipo -info "$app/Contents/MacOS/exult" | grep -q "$ARCH\$"
           dylibbundler -ns -od -b -x "$app/Contents/MacOS/exult" -d "$app/Contents/Resources/lib" \
-            -p @executable_path/../Resources/lib -s "$X86_PREFIX/lib" -i /usr/lib
-          codesign --force --deep --sign - "$app"
+            -p @executable_path/../Resources/lib -s "$LIB_PREFIX/lib" -i /usr/lib
+          # dylibbundler rewrote the libraries, so sign it all again (ad hoc:
+          # Apple Silicon runs nothing unsigned).  Each library on its own
+          # first: --deep leaves out Resources/lib (it counts them as data),
+          # and macOS stops the game at once on a library whose own
+          # signature no longer fits, while the app's still verifies.
+          codesign --force --sign - "$app/Contents/Resources/lib/"*.dylib
+          codesign --force --sign - "$app"
           codesign --verify --deep --strict "$app"
+          for f in "$app/Contents/MacOS/exult" "$app/Contents/Resources/lib/"*.dylib; do
+            codesign --verify --strict "$f"
+          done
           # It must need nothing from this build machine on the player's Mac.
           if otool -L "$app/Contents/MacOS/exult" "$app/Contents/Resources/lib/"*.dylib \
-              | grep -E "$X86_PREFIX|/opt/homebrew|/usr/local"; then
+              | grep -E "$LIB_PREFIX|/opt/homebrew|/usr/local"; then
             echo "The app still uses libraries from the build machine"
             exit 1
           fi
-          arch -x86_64 "$app/Contents/MacOS/exult" --version
+          # Nor a newer macOS than the one it is for: macOS stops anything
+          # that does at once, before the game can say why.
+          for f in "$app/Contents/MacOS/exult" "$app/Contents/Resources/lib/"*.dylib; do
+            minos=$(otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b&&$1=="minos"{print $2; exit}
+                                        /LC_VERSION_MIN_MACOSX/{v=1} v&&$1=="version"{print $2; exit}')
+            echo "$(basename "$f"): macOS $minos"
+            if [ "$(printf '%s\n%s\n' "$minos" "$MACOSX_DEPLOYMENT_TARGET" | sort -V | tail -1)" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+              echo "$(basename "$f") needs macOS $minos, newer than $MACOSX_DEPLOYMENT_TARGET"
+              exit 1
+            fi
+          done
+          arch -"$ARCH" "$app/Contents/MacOS/exult" --version
       - name: Make the disk image
         run: |
+          if [ "$ARCH" = arm64 ]; then
+            kind="Macs with Apple Silicon (M1 and later); for an Intel
+          processor, take the x86_64 disk image"
+          else
+            kind="Macs with an Intel processor; for Apple Silicon (M1 and
+          later), take the arm64 disk image"
+          fi
           mkdir dmg
           cp -R "Britannia Relit.app" dmg/
           ln -s /Applications dmg/Applications
           cp COPYING dmg/License.txt
-          cat > "dmg/Read Me.txt" <<'EOF'
+          cat > "dmg/Read Me.txt" <<EOF
           Britannia Relit, a fork of Exult with HD lighting.  This one is for
-          Macs with an Intel processor; for Apple Silicon (M1 and later),
-          take the arm64 disk image.
+          $kind.  It needs macOS $MACOSX_DEPLOYMENT_TARGET or later.
 
           To install, drag "Britannia Relit" onto Applications.
 
@@ -119,10 +154,10 @@ jobs:
           (section 2.3, "Default game folders on macOS").
           EOF
           hdiutil create -volname "Britannia Relit" -srcfolder dmg -format UDZO -ov \
-            BritanniaRelit-macOS-x86_64.dmg
+            "BritanniaRelit-macOS-$ARCH.dmg"
       - name: Keep the disk image
         uses: actions/upload-artifact@v7
         with:
-          name: macos-x86_64
-          path: BritanniaRelit-macOS-x86_64.dmg
+          name: macos-${{ inputs.arch }}
+          path: BritanniaRelit-macOS-${{ inputs.arch }}.dmg
           if-no-files-found: error
