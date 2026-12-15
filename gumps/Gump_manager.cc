@@ -1094,8 +1094,13 @@ bool Gump_manager::do_modal_gump(
 		SDL_Event event;
 		bool      got_event = false;
 		while (!escaped && !gump->is_done() && SDL_PollEvent(&event)) {
-			escaped   = !handle_modal_gump_event(gump, event);
-			got_event = true;
+			escaped = !handle_modal_gump_event(gump, event);
+			// A plain mouse move (no button held) changes nothing in the
+			// gump; the cursor lives on its own overlay layer. Repainting
+			// the whole HD-lit scene for it makes the cursor crawl.
+			if (event.type != SDL_EVENT_MOUSE_MOTION || event.motion.state != 0) {
+				got_event = true;
+			}
 		}
 
 		// A layer-backed gump is redrawn from scratch each frame, so any event
