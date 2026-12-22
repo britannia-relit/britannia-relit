@@ -3,6 +3,7 @@ update.bat
 ed.bat
 add.bat
 exult.cfg
+/docs/usecode.dis
 
 *.sav
 exult???.pcx

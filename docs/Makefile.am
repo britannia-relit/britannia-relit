@@ -52,7 +52,6 @@ EXTRA_DIST =		\
 	xml/HowTo	\
 	xml/html.xsl	\
 	xml/Makefile	\
-	xml/Makefile.win32	\
 	xml/php.xsl	\
 	xml/text.xsl	\
 	$(man_MANS)	\
@@ -82,7 +81,6 @@ EXTRA_DIST =		\
 	ucc.txt		\
 	usecode32.txt	\
 	usecode_bugs.txt	\
-	usecode.dis	\
 	usecode_ff.txt	\
 	unknown		\
 	weapons.txt
