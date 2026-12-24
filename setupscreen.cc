@@ -714,7 +714,7 @@ void Setup::check_audio(const std::string& path) {
 	audio    = {};
 	if (path.empty()) {
 		row.state  = Unset;
-		row.status = "Not set. The games' own MIDI music and sounds will play.";
+		row.status = "Not set. Relit's own sound effects and the games' MIDI music will play.";
 		return;
 	}
 	audio = find_audio(path);

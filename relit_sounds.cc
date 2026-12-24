@@ -94,15 +94,16 @@ namespace {
 		Sound& s = sounds()[name];
 		const bool trace = setting("config/audio/effects/trace_relit_sfx", false);
 		for (int n = 0; n < 16; n++) {
-			std::string path = "<DATA>/relit_sounds/" + name + "_" + std::to_string(n) + ".ogg";
+			// The macOS app keeps its own copies in the bundle, not in <DATA>.
+			std::string path = get_data_file_path("relit_sounds/" + name + "_" + std::to_string(n) + ".ogg");
 			if (n == 0 && (name == "rain" || name == "rain_indoor")) {
-				path = "<DATA>/relit_sounds/ambient/" + name + ".ogg";
+				path = get_data_file_path("relit_sounds/ambient/" + name + ".ogg");
 			}
 			if (n == 0 && name == "snow_air" && !U7exists(path)) {
-				path = "<DATA>/relit_sounds/ambient/snow.ogg";
+				path = get_data_file_path("relit_sounds/ambient/snow.ogg");
 			}
 			if (n == 0 && name == "cave_air" && !U7exists(path)) {
-				path = "<DATA>/relit_sounds/ambient/dungeon.ogg";
+				path = get_data_file_path("relit_sounds/ambient/dungeon.ogg");
 			}
 			if (!U7exists(path)) {
 				break;

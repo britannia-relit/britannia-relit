@@ -569,8 +569,9 @@ void Voice_over::conversation_started() {
 			found = root + "ambient/" + file;
 			break;
 		}
-		if (U7exists("<DATA>/relit_sounds/ambient/" + file)) {
-			found = "<DATA>/relit_sounds/ambient/" + file;
+		const std::string shipped = get_data_file_path("relit_sounds/ambient/" + file);
+		if (U7exists(shipped)) {
+			found = shipped;
 			break;
 		}
 	}
