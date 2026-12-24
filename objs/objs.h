@@ -81,7 +81,7 @@ protected:
 	//   gump's rectangle.
 
 	unsigned char lift;       // Raise by 4* this number.
-	short         quality;    // Some sort of game attribute.
+	short         quality = 0;    // Some sort of game attribute.
 	int           get_cxi() const;
 	int           get_cyi() const;
 
@@ -142,6 +142,8 @@ public:
 	Tile_coord get_missile_tile(int dir) const;
 	// Get distance to another object.
 	int distance(const Game_object* o2) const;
+	// Distance from a proposed position, using the same volume as an actual attack.
+	int distance_from(Tile_coord origin, const Game_object* other) const;
 	// Get direction to another object.
 	int distance(Tile_coord t2) const;
 	// Get direction to another object.
@@ -520,6 +522,7 @@ public:
 	virtual int get_effective_range(const Weapon_info* winf = nullptr, int reach = -1) const;
 	int  get_weapon_ammo(int weapon, int family, int proj, bool ranged, Game_object** ammo = nullptr, bool recursive = false);
 	void play_hit_sfx(int weapon, bool ranged);
+	Game_object* weapon_impact(Game_object* attacker, int weapon, int ammo, bool ranged);
 
 	virtual bool try_to_hit(Game_object* attacker, int attval) {
 		ignore_unused_variable_warning(attacker, attval);

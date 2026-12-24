@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #include "TestPlaces_gump.h"
+#include "relithelp.h"
 
 #include "Configuration.h"
 #include "Gump_ToggleButton.h"
@@ -148,12 +149,17 @@ using TestTime_button    = CallbackTextButton<TestPlaces_gump, int, int>;
 using TestTime_button1   = CallbackTextButton<TestPlaces_gump, int>;
 using TestPlaces_toggle  = CallbackToggleTextButton<TestPlaces_gump>;
 
+void TestPlaces_gump::help() {
+	Relit_help::open("testing");
+}
+
 TestPlaces_gump::TestPlaces_gump() : Modal_gump(nullptr, -1) {
 	SetProceduralBackground(TileRect(0, 0, width, yForRow(rows + 1) + 8 + 9 * 15 + 14), -1);
 	// Row 0: the pages, and closing.
 	common.push_back(std::make_unique<TestPage_button>(this, &TestPlaces_gump::show_page, std::tuple<int>(0), "Towns", left, yForRow(0), 60));
 	common.push_back(std::make_unique<TestPage_button>(
 			this, &TestPlaces_gump::show_page, std::tuple<int>(1), "Other places", left + 64, yForRow(0), 80));
+	common.push_back(std::make_unique<TestPlaces_button>(this, &TestPlaces_gump::help, "Help", width - left - 106, yForRow(0), 50));
 	common.push_back(std::make_unique<TestPlaces_button>(this, &TestPlaces_gump::close, "Close", width - left - 50, yForRow(0), 50));
 	// The places, a column at a time.
 	int count[2] = {0, 0};

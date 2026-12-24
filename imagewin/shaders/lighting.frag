@@ -750,6 +750,9 @@ vec3 forest_floor(vec3 base, vec2 world, vec4 wood) {
 	return base;
 }
 
+#include "powder.glsl"
+#include "verge.glsl"
+
 void main() {
 	vec2  size   = tex_size.xy;
 	vec2  pos    = v_uv * size;
@@ -898,17 +901,13 @@ void main() {
 	}
 	vec3 N_still = N;    // (Without the wind's tossing: where snow lies on the leaves.)
 	if (material == MAT_FOREST && fx_wind()) {
-		// Wind in the trees: gusts roll across the crowns, tossing the
-		// leaves so their paler undersides show and they catch the light
-		// differently, in bands that move through the trees; and the leaves
-		// flutter.
-		vec2  W       = wind();
-		vec2  Wd      = normalize(W);
-		float gust    = smoothstep(0.38, 0.62, fbm(Pw.xy * 0.02 - wind_travel() * 0.06));
-		float wave    = sin(tex_size.z * 1.7 - dot(Pw.xy, Wd) * 0.09);    // Rolling over the crowns.
-		float flutter = noise(Pw.xy * 0.7 + vec2(tex_size.z * 3.1, -tex_size.z * 2.3)) - 0.5;
-		tossed        = (0.5 + 0.5 * wave) * (0.25 + 0.75 * gust);
-		N.xy += (Wd * tossed * 0.5 + vec2(-Wd.y, Wd.x) * flutter * 0.6 * (0.3 + 0.7 * gust)) * (1.0 + 0.7 * winter.x);    // (Harder in a gale.)
+		// Slow pressure across the crown, with local changes in the leaves.
+		vec2 Wd = normalize(wind());
+		float gust = smoothstep(.25,.75,fbm(Pw.xy*.012-wind_travel()*.036));
+		float patchPhase = noise(Pw.xy*.24)*12.;
+		float flutter = noise(vec2(patchPhase,tex_size.z*1.35))-.5;
+		tossed = .14+.22*gust+.10*flutter;
+		N.xy += (Wd*tossed*.36 + vec2(-Wd.y,Wd.x)*flutter*(.14+.12*gust))*(1.+.7*winter.x);
 		N = normalize(N);
 	}
 	// The relief of individual palette specks overwhelms the smoother
@@ -929,18 +928,22 @@ void main() {
 		// (Over two texels each way, so the art's grain doesn't make it
 		// noisy; gentler on paving, whose stones are small.)
 		float h0 = art_lum(texel);
-		float g[8];
+		float samples[8];
 		for (int k = 0; k < 8; k++) {
 			int   r  = k < 4 ? 1 : 2;
 			int   kk = k & 3;
 			ivec2 q  = texel + ivec2(kk == 0 ? r : kk == 1 ? -r : 0, kk == 2 ? r : kk == 3 ? -r : 0);
 			vec4  gq = texelFetch(u_gbuf, clamp(q, ivec2(0), ivec2(size) - 1), 0);
 			bool  same = abs(gq.r * 255.0 - z) < 2.5 && material_of(gq) == material && (flags_of(gq) & UNLIT) == 0;
-			g[k]       = !same ? h0 : tree_own && kk >= 2 ? art_lum_row(texel, q - texel, tree_off) : art_lum(q);
+			samples[k]       = !same ? h0 : tree_own && kk >= 2 ? art_lum_row(texel, q - texel, tree_off) : art_lum(q);
 		}
 		bool  paving = (flags & GROUND) != 0 && material == MAT_SOLID;
-		float k_     = crown ? 0.70 : rounded_mat(material) ? 1.2 : paving ? 1.4 : 2.4;
-		vec2  grad   = vec2(g[0] - g[1] + 0.5 * (g[4] - g[5]), g[2] - g[3] + 0.5 * (g[6] - g[7])) * 0.5;
+		// Retain the joint mask for weathering, but only apply grain once.
+		bool mapped = (mapped_of(g) && (material != MAT_POLISHED || flags == FACE_TOP))
+					  || ((flags & DOOR) != 0 && material == MAT_SOLID)
+					  || (material == MAT_POLISHED && flags == GROUND);
+		float k_ = mapped ? 0.0 : crown ? 0.70 : rounded_mat(material) ? 1.2 : paving ? 1.4 : 2.4;
+		vec2  grad   = vec2(samples[0] - samples[1] + 0.5 * (samples[4] - samples[5]), samples[2] - samples[3] + 0.5 * (samples[6] - samples[7])) * 0.5;
 		grad         = clamp(grad * k_, vec2(-1.0), vec2(1.0)) * (1.0 - 0.84 * desert);
 		int   face = flags & FACE_MASK;
 		if (face == FACE_TOP) {
@@ -959,7 +962,7 @@ void main() {
 		}
 		N       = normalize(N);
 		N_still = normalize(N_still);
-		relief = clamp((h0 - 0.25 * (g[0] + g[1] + g[2] + g[3])) * 4.0, -1.0, 1.0);
+		relief = clamp((h0 - 0.25 * (samples[0] + samples[1] + samples[2] + samples[3])) * 4.0, -1.0, 1.0);
 	}
 	float wrap     = (rounded_mat(material) || material == MAT_FOREST || material == MAT_PERSON) ? 0.35 : 0.0;
 	float time     = tex_size.z;
@@ -1038,7 +1041,11 @@ void main() {
 	// Weather on surfaces.  Rain soaks into their colour before it pools
 	// in hollows.  The persistent wetness dries away after the rain;
 	// snow settles over it on what faces up.
-	vec3  base    = to_linear(albedo);
+	vec3 ground_colour=albedo;
+	if(fx_detail() && env.x<.5 && !water && flags==GROUND && zl<3. &&
+		(material==MAT_GRASS || sandy(material)))
+		ground_colour=verge_colour(texel,material,albedo,Pw.xy);
+	vec3 base=to_linear(ground_colour);
 	// Snow that's in the art (Serpent Isle's north).
 	float field_snow = field_snow_of(material);
 	base          = mix(base, base * vec3(1.2, 1.28, 1.12) + vec3(0.008), tossed * 0.6);    // Undersides.
@@ -1637,6 +1644,18 @@ void main() {
 			base = mix(base, base * 0.88, pressed * printed);
 		}
 	}
+	float powder=0.;
+	if(snowy>0. && !water && !roof && (flags&(ACTOR|BARE))==0 &&
+	   (on_land || snow_art)) {
+		float cover=snowy*(1.-slush);
+		vec3 shape=powder_surface(Pw.xy);
+		float mass=cover*cover;
+		N=normalize(N-vec3(shape.yz*mass*(on_land?1.:.48),0.));
+		if(on_land) {
+			powder=clamp((4.+shape.x)*mass+4.5*drift-2.8*pressed*printed,0.,12.);
+			base*=1.+.045*shape.x*mass;
+		}
+	}
 	wet *= 1.0 - snowy;
 	const vec3 V  = vec3(0.57735);    // Towards the viewer.
 	vec3  shine      = vec3(0.0);    // Light reflected by wet surfaces and water.
@@ -1761,7 +1780,28 @@ void main() {
 	// As cloud comes over the sun they blur out, then fade away.
 	float cover  = winter.w;
 	float canopy = 1.0 - smoothstep(0.6, 1.0, cover);
-	vec3  sun    = vec3(0.0);    // The sun's (or Trammel's), for the snow's glitter.
+	vec3  sun    = vec3(0.0);    // The sun, or Trammel.
+	// A few grains have a face that can reflect a light towards the
+	// viewer. Its tilt belongs to the world pixel, even as the view moves.
+	float peak_snow = snowy < 0.4 ? peak_snow_of(material, flags, albedo) : 0.0;
+	float lain = max(snowy, field_snow * smoothstep(0.35, 0.55, dot(albedo, vec3(0.2126, 0.7152, 0.0722))));
+	if (field_snow == 0.0) {
+		lain = max(lain, peak_snow);
+	}
+	float grain = 0.0;
+	vec3 facet = N;
+	if (lain > 0.4 && pressed < 0.3 && material != MAT_PERSON) {
+		vec2 site = floor(Pw.xy);
+		if (hash12(site + 31.7) > 0.963) {
+			vec2 tilt = vec2(hash12(site + 7.3), hash12(site + 84.9)) * 2.0 - 1.0;
+			facet = normalize(N + vec3(1.35 * tilt, 0.0));
+			grain = smoothstep(0.4, 0.8, lain) * (1.0 - slush);
+			if (lain > snowy) {
+				grain *= smoothstep(0.5, 0.85, N.z);
+			}
+		}
+	}
+	vec3 glitter = vec3(0.0);
 	vec3  sheen  = vec3(0.0);
 	// Gather the rim in the same loops as the diffuse light. It follows
 	// the same shadows, cloud cover and flicker without a second light list.
@@ -1803,7 +1843,14 @@ void main() {
 		if (figure) {
 			rim_light += s * rim_weight(edge, L);
 		}
-		float sun_h = max(dot(N, normalize(L + V)), 0.0);
+		vec3 H = normalize(L + V);
+		if (grain > 0.0) {
+			// Each moon and the sun reach different grains. Use the actual
+			// shadow and cloud attenuation, with no independent twinkle.
+			float glint = smoothstep(0.978, 1.0, dot(facet, H));
+			glitter += s * (0.50 * grain * glint * ndl);
+		}
+		float sun_h = max(dot(N, H), 0.0);
 		shine += s * pow(sun_h, spec_sun) * tile_glaze;
 		if (roof && wet > 0.0 && fx_detail()) {
 			// A film of rain on the curved caps catches a broader image
@@ -1883,28 +1930,6 @@ void main() {
 	}
 	// Snow covers the glossy stone or tile beneath it.
 	sheen *= 1.0 - snowy;
-	// Snow glitters in the sun: here and there a crystal catches it, now
-	// and then (a texel, fixed in the world; none in shade).
-	vec3 glitter = vec3(0.0);
-	// (Snow in the art too, where it's bright: not its blue shade.)
-	float lain = max(snowy, field_snow * smoothstep(0.35, 0.55, dot(albedo, vec3(0.2126, 0.7152, 0.0722))));
-	if (lain > 0.4 && pressed < 0.3 && material != MAT_PERSON) {
-		vec2  cell = floor(Pw.xy);
-		float h    = hash12(cell + 31.7);
-		if (h > 0.992) {
-			float tw = 0.5 + 0.5 * sin(time * (1.2 + 2.5 * hash12(cell + 7.3)) + h * 300.0);
-			float day = smoothstep(0.6, 1.4, day_info.y);    // (Sunlight: not the moons.)
-			glitter   = sun * pow(tw, 12.0) * 0.85 * smoothstep(0.4, 0.8, lain) * day * (lain > snowy ? smoothstep(0.5, 0.85, N.z) : 1.0);
-		}
-	}
-	// The snow on the mountains' heights (the white streaks in their art,
-	// all the year) glitters too, where the sun's on it.
-	float peak_snow = snowy < 0.4 ? peak_snow_of(material, flags, albedo) : 0.0;
-	if (peak_snow > 0.0 && field_snow == 0.0) {
-		float day = smoothstep(0.6, 1.4, day_info.y);
-		glitter += sun * peak_glint(floor(Pw.xy), time) * peak_snow * day * smoothstep(0.5, 0.85, N.z);
-	}
-
 	// Point lights: torches, candles, fires, magic.  (Not on the rock above a
 	// cave: that's outside it.)
 	int  count   = light_count();
@@ -1947,6 +1972,7 @@ void main() {
 		}
 	}
 	vec3 candle = vec3(0.0);
+	vec3 lamps = vec3(0.0);
 	for (int i = 0; i < count; i++) {
 		vec4  lp   = lights[3 * i];
 		vec4  lc   = lights[3 * i + 1];
@@ -1970,11 +1996,20 @@ void main() {
 		float fl  = 1.0 - light_flicker(lc) * (0.10 * sin(time * 9.0 + ls * 1.7) + 0.06 * sin(time * 23.0 + ls * 4.1));
 		float vis = light_vis(i, occ);
 		vec3 lit = lc.rgb * (att * fl * vis * direct_contact);
-		light += lit * nd;
+		lamps += lit * nd;
 		if (figure) {
 			rim_light += lit * rim_weight(edge, Ld) * (0.75 - 0.45 * dot(Ld, V));
 		}
-		float halfway = max(dot(N, normalize(Ld + V)), 0.0);
+		vec3 H = normalize(Ld + V);
+		if (grain > 0.0) {
+			// A moving lamp sweeps across the facets. Near the edge of a
+			// reflection a flame brightens and fades with its own flicker.
+			float glint = smoothstep(0.972, 1.0, dot(facet, H) + 0.04 * (fl - 1.0));
+			vec3 incident = lit * nd;
+			float strength = max(incident.r, max(incident.g, incident.b));
+			glitter += incident * (grain * glint * 0.16 / (1.0 + strength));
+		}
+		float halfway = max(dot(N, H), 0.0);
 		shine += lit * pow(halfway, spec_light);
 		if (polish > 0.0 && light_flicker(lc) > 0.0 && lc.r > lc.b && light_shadows(lc)) {
 			candle += lit * (0.65 * pow(halfway, 8.0) + 0.35 * pow(halfway, 40.0));
@@ -1988,10 +2023,14 @@ void main() {
 			gold_hot += lit * pow(gh, 40.0);
 		}
 		if (seeping) {
-			vec3 H = normalize(Ld + V);
 			film_shine += lit * (0.2 * pow(max(dot(Nw, H), 0.0), 20.0) + pow(max(dot(Nr, H), 0.0), 160.0));
 		}
 	}
+
+	// Powder absorbs much of the local light. Compress the combined pool
+	// at the source, preserving its warm hue and the surrounding sky fill.
+	float lamp_peak = max(lamps.r, max(lamps.g, lamps.b));
+	light += lamps * mix(1.0, 0.48 / (1.0 + 0.25 * lamp_peak), snowy);
 
 	// A dragon's scales glimmer: the tips of them (the orange and light
 	// red in the art; a drake's, the bright green) catch the light, each in
@@ -2208,6 +2247,11 @@ void main() {
 		col        = mix(col, col * (lc / max(l_, 1e-4)), peak_snow);
 	}
 	col = col * lip_shade + glitter;
+	// Dark plumage stays independent of the surface underneath a flying rook.
+	if(material==MAT_PERSON && (flags&(ACTOR|BARE))==(ACTOR|BARE)) {
+		vec3 daylight=clamp(sky.rgb+bounce.rgb+.52*key_light_up(),vec3(.24),vec3(1.25));
+		col=albedo*daylight*vec3(.32,.35,.40);
+	}
 	// Clear ice is glossy: the sun and the lamps shine off it sharply.
 	col += shine * iced * (1.0 - frost) * 0.8;
 

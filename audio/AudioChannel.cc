@@ -82,7 +82,7 @@ namespace Pentagram {
 
 	void AudioChannel::playSample(
 			AudioSample* sample_, int loop_, int priority_, bool paused_, uint32 pitch_shift_, int lvol_, int rvol_,
-			sint32 instance_id_) {
+			sint32 instance_id_, SoundGroup group_) {
 #ifdef DEBUG
 		std::cout << formatTicks() << "AudioChannel::playSample, volume left " << lvol_ << " right " << rvol_ << " sample rate "
 				  << sample_->getRate() << " Hz -> " << sample_rate << " Hz" << std::endl;
@@ -97,6 +97,7 @@ namespace Pentagram {
 		paused           = paused_;
 		pitch_shift      = pitch_shift_;
 		instance_id      = instance_id_;
+		group            = group_;
 		distance         = 0;
 		balance          = 0;
 		overall_position = 0;
@@ -162,11 +163,12 @@ namespace Pentagram {
 		}
 	}
 
-	void AudioChannel::resampleAndMix(sint16* stream, uint32 bytes) {
+	void AudioChannel::resampleAndMix(sint16* stream, uint32 bytes, int gain) {
 		if (!sample || paused) {
 			return;
 		}
 
+		mix_gain = gain;
 		// Update fp_speed
 		fp_speed = (pitch_shift * sample->getRate()) / sample_rate;
 		// Get and Mix data
@@ -813,8 +815,8 @@ namespace Pentagram {
 			}
 		}
 
-		lvol = lvol * (256 - distance) * lbal / 65536;
-		rvol = rvol * (256 - distance) * rbal / 65536;
+		lvol = lvol * mix_gain / 256 * (256 - distance) * lbal / 65536;
+		rvol = rvol * mix_gain / 256 * (256 - distance) * rbal / 65536;
 	}
 
 }    // namespace Pentagram

@@ -22,6 +22,7 @@ libaudio_la_SOURCES =	\
 	AudioChannel.cc \
 	AudioChannel.h  \
 	AudioMixer.cc   \
+	CaveReverb.h    \
 	AudioMixer.h    \
 	AudioSample.cc  \
 	AudioSample.h   \

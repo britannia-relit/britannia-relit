@@ -23,10 +23,12 @@
 #endif
 
 #include "Gump_manager.h"
+#include "worldeditor.h"
 
 #include "Actor_gump.h"
 #include "Audio.h"
 #include "Book_gump.h"
+#include "CombatOrder_gump.h"
 #include "CombatStats_gump.h"
 #include "Configuration.h"
 #include "Dynamic_container_gump.h"
@@ -201,7 +203,8 @@ void Gump_manager::render_gump_part_to_layer(Gump* g, int z, int part, bool is_h
 	gwin->pop_render_target(prev);
 
 	Image_window* iwin = gwin->get_win();
-	const float   f    = iwin->get_ui_scale_factor(ui_kind_for(g, is_hud));
+	const float   f    = dynamic_cast<CombatOrder_gump*>(g) ? CombatOrder_gump::display_scale()
+															: iwin->get_ui_scale_factor(ui_kind_for(g, is_hud));
 	int           csx;
 	int           csy;
 	iwin->game_to_screen(b.x + b.w / 2, b.y + b.h / 2, false, csx, csy);
@@ -619,8 +622,8 @@ void Gump_manager::add_gump(
 			int ngy;
 			int ogx;
 			int ogy;
-			iwin->screen_to_game(static_cast<int>(ncsx), static_cast<int>(ncsy), false, ngx, ngy);
-			iwin->screen_to_game(csx, csy, false, ogx, ogy);
+			iwin->canvas_to_game(static_cast<int>(ncsx), static_cast<int>(ncsy), false, ngx, ngy);
+			iwin->canvas_to_game(csx, csy, false, ogx, ogy);
 			x += ngx - ogx;
 			y += ngy - ogy;
 			cnt = 0;    // Restart the stagger since we wrapped back on-screen.
@@ -847,7 +850,7 @@ bool Gump_manager::okay_to_quit(Paintable* paint) {
 		return false;
 	}
 	inthis = true;
-	if (Yesno_gump::ask(GumpStrings::Doyoureallywanttoquit_(), paint)) {
+	if (Yesno_gump::ask(GumpStrings::Doyoureallywanttoquit_(), paint) && World_editor::confirm_quit()) {
 		quitting_time = QUIT_TIME_YES;
 	}
 	inthis = false;
@@ -1094,8 +1097,11 @@ bool Gump_manager::do_modal_gump(
 		SDL_Event event;
 		bool      got_event = false;
 		while (!escaped && !gump->is_done() && SDL_PollEvent(&event)) {
-			escaped   = !handle_modal_gump_event(gump, event);
-			got_event = true;
+			// The cursor has its own layer. Keep repaint requests from
+			// earlier events in this batch, including clicks and drags.
+			const bool cursor_only = event.type == SDL_EVENT_MOUSE_MOTION && !event.motion.state;
+			escaped                = !handle_modal_gump_event(gump, event);
+			got_event              = got_event || !cursor_only;
 		}
 
 		// A layer-backed gump is redrawn from scratch each frame, so any event

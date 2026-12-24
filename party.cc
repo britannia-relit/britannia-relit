@@ -30,9 +30,11 @@ Modified 2026 for the Britannia Relit fork (HD lighting, smooth walking).
 #include "Face_stats.h"
 #include "ShortcutBar_gump.h"
 #include "actors.h"
+#include "actor-space.h"
 #include "dir.h"
 #include "exult.h"
 #include "frameseq.h"
+#include "gamemap.h"
 #include "gamewin.h"
 #include "ignore_unused_variable_warning.h"
 #include "schedule.h"
@@ -443,30 +445,15 @@ inline bool Clear_to_leader(
 
 const int max_cost = 10000;
 
-static int Get_cost(
-		Actor*     npc,                       // NPC to take the step.
-		Actor*     leader,                    // NPC he's following.
-		Tile_coord to,                        // Tile to step to.
-		Actor**    find_blocking = nullptr    // Returns blocking party member.
-) {
-	int cost = 0;
-	if (find_blocking) {
-		*find_blocking = nullptr;
+static int Get_cost(Actor* npc, Actor* leader, Tile_coord to, const actor_space::Nearby& group) {
+	if (npc->is_blocked(to)) {
+		return max_cost;
 	}
-	if (npc->is_blocked(to)) {    // (To.tz is updated.)
-		// Can't go there.
-		if (find_blocking) {
-			// Find member we can swap with.
-			*find_blocking = Find_member_blocking(to, 1 + npc->get_party_id());
-			if (!*find_blocking) {
-				return max_cost;
-			}
-			to.tz = (*find_blocking)->get_lift();
-			cost += 1;    // Assess one point to swap.
-		} else {
-			return max_cost;
-		}
+	const int gap = group.party_gap(to);
+	if (gap < 0 || actor_space::blocked(npc, to)) {
+		return max_cost;
 	}
+	int              cost   = gap == 0 ? 8 : 0;
 	const Tile_coord lpos   = leader->get_tile();
 	const int        difftz = to.tz - lpos.tz;
 	const int    // Measure closeness.
@@ -501,33 +488,17 @@ static bool Take_best_step(
 
 	int        best_cost = max_cost + 8;
 	Tile_coord best(-1, -1, -1);
-	Actor*     best_in_way = nullptr;
+	const actor_space::Nearby group(npc);
 	for (const int i : deltadir) {
-		const int        diri = (dir + i) % 8;
-		const Tile_coord to   = pos.get_neighbor(diri);
-		Actor*           in_way;    // Fudge cost with diff. in dir.
-		const int        cost = Get_cost(npc, leader, to, &in_way);
+		const Tile_coord to   = pos.get_neighbor((dir + i) % 8);
+		const int        cost = Get_cost(npc, leader, to, group);
 		if (cost < best_cost) {
-			best_cost   = cost;
-			best_in_way = in_way;
-			best        = to;
+			best_cost = cost;
+			best      = to;
 		}
 	}
-	if (best_cost >= max_cost) {
-		return false;
-	}
-	if (!best_in_way) {    // Nobody in way?
-		return npc->step(best, frame);
-	}
-	best = best_in_way->get_tile();    // Swap positions.
-	Game_object_shared npc_keep;
-	Game_object_shared best_keep;
-	npc->remove_this(&npc_keep);
-	best_in_way->remove_this(&best_keep);
-	npc->change_frame(frame);    // Appear to take a step.
-	npc->move(best);
-	best_in_way->move(pos);
-	return true;
+	// Wait if boxed in. Never swap two followers through one another.
+	return best_cost < max_cost && npc->step(best, frame);
 }
 
 /*
@@ -584,13 +555,13 @@ int Party_manager::step(
 	// Get next (updates step_index).
 	const int frame = frames->get_next(step_index);
 	// Want dz<=1, dx<=2, dy<=2.
-	if (Is_step_okay(npc, leader, to) && npc->step(to, frame))
+	if (Is_step_okay(npc, leader, to) && actor_space::Nearby(npc).party_gap(to) > 0 && npc->step(to, frame))
 		;
 	// Could have died from stepping on
 	//   something.
 	else if (npc->is_dead() || !Take_best_step(npc, leader, pos, frame, npc->get_direction(dest))) {
 		// Failed to take a step.
-		cout << npc->get_name() << " failed to take a step" << endl;
+		// The leader may free a tile on the next step.
 		frames->decrement(step_index);
 		return dir;
 	}
@@ -604,6 +575,56 @@ bool Party_manager::can_yield(Actor* npc) {
 		return false;
 	}
 	return npc->get_schedule_type() == Schedule::follow_avatar && (npc->get_framenum() & 15) <= 2;
+}
+
+// Yield to the Avatar, or settle one step away from a neighbour when
+// the group stops. A voluntary step must actually clear the whole body.
+bool Party_manager::make_room(Actor* npc, int direction) {
+	if (!can_yield(npc) || npc->is_pos_invalid() || npc->get_map() != gwin->get_map()) {
+		return false;
+	}
+	const actor_space::Nearby group(npc);
+	const auto                here     = npc->get_tile();
+	const bool                yielding = direction >= 0;
+	if (!yielding && (group.party_gap(here) > 0 || gwin->in_combat() || gwin->main_actor_dont_move())) {
+		return false;
+	}
+	const auto* avatar     = gwin->get_main_actor();
+	Tile_coord  best       = here;
+	int         best_dir   = -1;
+	int         best_score = -1;
+	// Prefer a sidestep. In a narrow passage, keep moving ahead.
+	for (int turn : {2, 6, 1, 7, 3, 5, 0, 4}) {
+		if (yielding && turn == 4) {
+			continue;
+		}
+		const int facing = ((yielding ? direction : npc->get_dir_facing()) + turn) % 8;
+		auto      to     = here.get_neighbor(facing);
+		if (npc->is_blocked(to) || (!yielding && to.tz != here.tz)) {
+			continue;
+		}
+		const int gap = group.party_gap(to);
+		if (gap < (yielding ? 0 : 1) || actor_space::blocked(npc, to)) {
+			continue;
+		}
+		bool  water, poison;
+		auto* chunk = gwin->get_map()->get_chunk(to.tx / c_tiles_per_chunk, to.ty / c_tiles_per_chunk);
+		Actor::get_tile_info(npc, gwin, chunk, to.tx % c_tiles_per_chunk, to.ty % c_tiles_per_chunk, water, poison);
+		if (poison && !to.tz) {
+			continue;
+		}
+		const int preference = yielding ? (turn == 2 || turn == 6 ? 2
+										   : turn                 ? 1
+																  : 0)
+										: std::clamp(avatar->distance(here) - avatar->distance(to), -1, 1);
+		const int score      = 4 * gap + preference;
+		if (score > best_score) {
+			best_score = score;
+			best       = to;
+			best_dir   = facing;
+		}
+	}
+	return best_dir >= 0 && npc->step(best, npc->get_dir_framenum(best_dir, Actor::standing));
 }
 
 // Smooth formation walking. Each companion follows the same trail at a
@@ -653,7 +674,9 @@ void Party_manager::follow_step(Actor* npc, int id) {
 	// Yield only in the next two tiles of the Avatar's lane. Otherwise a
 	// companion on the inside of a turn can simply wait for the trail.
 	const bool yield = dist <= 2 && ax * dx + ay * dy > 0 && ax * dy == ay * dx;
-	if (!yield && dist <= gap && trail_length <= size_t(gap)) {
+	const actor_space::Nearby group(npc);
+	const bool                crowded = group.party_gap(pos) <= 0;
+	if (!yield && !crowded && dist <= gap && trail_length <= size_t(gap)) {
 		return;
 	}
 	const size_t     lag    = std::min(size_t(gap), trail_length - 1);
@@ -662,7 +685,7 @@ void Party_manager::follow_step(Actor* npc, int id) {
 	const int        tx     = Tile_coord::delta(target.tx, ahead.tx);
 	const int        ty     = Tile_coord::delta(target.ty, ahead.ty);
 	const int        along  = Tile_coord::delta(pos.tx, target.tx) * tx + Tile_coord::delta(pos.ty, target.ty) * ty;
-	if (!yield && dist <= gap && along <= 0 && pos.distance_2d(target) <= 2) {
+	if (!yield && !crowded && dist <= gap && along <= 0 && pos.distance_2d(target) <= 2) {
 		return;
 	}
 
@@ -680,15 +703,14 @@ void Party_manager::follow_step(Actor* npc, int id) {
 			// off centre. Cap the bonus there so it never rewards straying.
 			score -= 8 * std::min(6, std::abs(x * ty - y * tx));
 		}
-		if (p.distance_2d(head) < 2) {
-			score += 18;
+		// Include busy, waiting and independently walking party members.
+		// Prefer a free tile between bodies. Adjacent steps are still
+		// available for single-file movement through a doorway.
+		const int separation = group.party_gap(p);
+		if (separation < 0) {
+			return max_cost;
 		}
-		for (size_t i = 0; i < validcnt; ++i) {
-			if (valid[i] != npc && !valid[i]->is_pos_invalid()) {
-				const int separation = p.distance(valid[i]->get_tile());
-				score += separation < 2 ? 16 : separation == 2 ? 3 : 0;
-			}
-		}
+		score += separation == 0 ? 42 : separation == 1 ? 3 : 0;
 		return score;
 	};
 
@@ -705,7 +727,7 @@ void Party_manager::follow_step(Actor* npc, int id) {
 		}
 		const int turn  = std::abs(dir - facing);
 		const int score = cost(to) + std::min(turn, 8 - turn);
-		if (score < best_cost) {
+		if (score < best_cost && !actor_space::blocked(npc, to)) {
 			best      = to;
 			best_cost = score;
 		}
@@ -725,7 +747,9 @@ void Party_manager::follow_step(Actor* npc, int id) {
 		}
 		const int pace  = gwin->get_main_actor()->get_frame_time();
 		const int speed = pace > 0 ? pace - pace / 4 : gwin->get_std_delay();
-		if (npc->walk_path_to_tile(trail[1], speed, 0, 1, 1)) {
+		// Catch up a little ahead of our place in the line, without
+		// sending every straggler to the tile behind the Avatar.
+		if (npc->walk_path_to_tile(trail[lag > 2 ? lag - 2 : 1], speed, 0, 1, 1)) {
 			return;
 		}
 	}

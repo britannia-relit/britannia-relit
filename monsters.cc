@@ -23,6 +23,7 @@
 #endif
 
 #include "monsters.h"
+#include "actor-space.h"
 
 #include "respawn.h"
 
@@ -38,6 +39,7 @@
 #include "monstinf.h"
 #include "objiter.h"
 #include "objs/contain.h"
+#include "relit_sounds.h"
 #include "schedule.h"
 #include "ucmachine.h"
 #include "weaponinf.h"
@@ -337,6 +339,35 @@ Game_object_shared Monster_actor::create(
 	}
 	monster->set_invalid();    // Place in world.
 	if (pos.tx >= 0) {
+		// The first terrain opening can still be occupied by an actor
+		// finishing a step. Search outward, keeping the original lift
+		// and movement type (including swimming). Preserve the requested
+		// spawn if the entire area is full, so scripts keep their actor.
+		if (sched == Schedule::combat && actor_space::blocked(monster, pos, 0, true)) {
+			const auto& info = monster->get_info();
+			const int w = info.get_3d_xtiles(0), h = info.get_3d_ytiles(0);
+			const int height = info.get_3d_height();
+			auto open_spot = [&]() {
+				for (int r = 1; r <= 5; ++r) {
+					for (int y = -r; y <= r; ++y) {
+						for (int x = -r; x <= r; ++x) {
+							if (std::abs(x) != r && std::abs(y) != r) {
+								continue;
+							}
+							const Tile_coord at(FIX_COORD(pos.tx + x), FIX_COORD(pos.ty + y), pos.tz);
+							int lift;
+							if (!Map_chunk::is_blocked(height, at.tz, at.tx - w + 1, at.ty - h + 1, w, h, lift,
+													   monster->get_type_flags(), 0, 0)
+								&& !actor_space::blocked(monster, at, 0, true)) {
+								return at;
+							}
+						}
+					}
+				}
+				return pos;
+			};
+			pos = open_spot();
+		}
 		monster->move(pos.tx, pos.ty, pos.tz);
 	}
 	if (equipment) {
@@ -349,6 +380,9 @@ Game_object_shared Monster_actor::create(
 		sched = static_cast<int>(Schedule::loiter);
 	}
 	monster->set_schedule_type(sched);
+	if (Relit_sounds::is_wolf(shnum) && pos.tx >= 0) {
+		Relit_sounds::wolf_spawned(monster);
+	}
 	return new_monster;
 }
 
@@ -400,7 +434,7 @@ bool Monster_actor::step(
 	Map_chunk* nlist = gmap->get_chunk(cx, cy);
 	nlist->setup_cache();    // Setup cache if necessary.
 	// Blocked?
-	if (is_blocked(t, nullptr, force ? MOVE_ALL : 0)) {
+	if (is_blocked(t, nullptr, force ? MOVE_ALL : 0) || (!force && actor_space::blocked(this, t, frame))) {
 		if (schedule) {    // Tell scheduler.
 			schedule->set_blocked(t);
 		}
@@ -426,6 +460,7 @@ bool Monster_actor::step(
 		dormant = true;
 		return false;
 	}
+	Relit_sounds::footstep(this);
 	quake_on_walk();
 	return true;    // Add back to queue for next time.
 }

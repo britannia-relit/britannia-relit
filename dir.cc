@@ -25,16 +25,10 @@
 
 #include "dir.h"
 
-#include "exult_constants.h"
+#include "tiles.h"
 
 static int Wrap_Delta(int delta) {
-	if (delta >= c_num_tiles / 2) {    // World-wrapping.
-		return c_num_tiles / 2 - delta;
-	} else if (delta <= -c_num_tiles / 2) {
-		return -c_num_tiles / 2 - delta;
-	} else {
-		return delta;
-	}
+	return Tile_coord::delta(0, delta);
 }
 
 /*

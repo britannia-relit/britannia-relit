@@ -38,9 +38,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "game.h"
 #include "gameclk.h"
 #include "gamewin.h"
+#include "relit_sounds.h"
 #include "sfxinf.h"
 
 #include <map>
+#include <random>
 #include <string>
 
 using std::ostream;
@@ -53,6 +55,24 @@ static inline bool Get_sfx_out_of_range(Game_window* gwin, const Tile_coord& opo
 	const Tile_coord apos(size.x + size.w / 2, size.y + size.h / 2, gwin->get_camera_actor()->get_lift());
 
 	return apos.square_distance_screen_space(opos) > (MAX_SOUND_FALLOFF * MAX_SOUND_FALLOFF);
+}
+
+// Keep the queued ID intact so a wolf going down cancels any pending snarl.
+// Choose at playback time so nearby wolves share the same no-repeat history.
+static int object_sample(int sfx) {
+	if (sfx != Audio::action_sfx("wolf-attack-fallback", -1)) {
+		return sfx;
+	}
+	const int alt = Audio::action_sfx("wolf-attack-fallback/1", -1);
+	if (alt < 0) {
+		return sfx;
+	}
+	const int takes[] = {sfx, alt, Audio::action_sfx("wolf-attack-fallback/2", -1)};
+	const int count   = takes[2] < 0 ? 2 : 3;
+	static std::minstd_rand rng(28091);
+	static int last = -1;
+	last = last < 0 ? 0 : (last + 1 + rng() % (count - 1)) % count;
+	return takes[last];
 }
 
 /*
@@ -75,7 +95,7 @@ void Object_sfx::Play(Game_object* obj, int sfx, int delay) {
 		if (!halt && osfx->channel == -1 && sfx > -1) {    // First time?
 			// Start playing.
 			const int volume = AUDIO_MAX_VOLUME;    // Set volume based on distance.
-			osfx->channel    = Audio::get_ptr()->play_sound_effect(sfx, osfx->last_pos, volume, 0);
+			osfx->channel    = Audio::get_ptr()->play_sound_effect(object_sample(sfx), osfx->last_pos, volume, 0);
 		}
 		delay = 100;
 	}
@@ -117,6 +137,14 @@ void Object_sfx::handle_event(
 
 	Game_object*             outer;
 	const Game_object_shared obj_ptr = obj.lock();
+	// A strike may still be queued when the wolf falls. Leave room for its yelp.
+	if (sfx >= 0 && sfx == Audio::action_sfx("wolf-attack-fallback", -1)) {
+		const Actor* wolf = obj_ptr ? obj_ptr->as_actor() : nullptr;
+		if (!wolf || wolf->is_dead() || wolf->is_knocked_out()) {
+			stop();
+			return;
+		}
+	}
 	if (obj_ptr) {
 		outer    = obj_ptr->get_outermost();
 		last_pos = outer->get_center_tile();
@@ -137,7 +165,7 @@ void Object_sfx::handle_event(
 	if (!halt && channel == -1 && sfx > -1) {    // First time?
 		// Start playing.
 		const int volume = AUDIO_MAX_VOLUME;    // Set volume based on distance.
-		channel          = Audio::get_ptr()->play_sound_effect(sfx, last_pos, volume, 0);
+		channel          = Audio::get_ptr()->play_sound_effect(object_sample(sfx), last_pos, volume, 0);
 	} else if (channel != -1) {
 		if (halt) {
 			Audio::get_ptr()->stop_sound_effect(channel);
@@ -182,6 +210,13 @@ void Shape_sfx::update(bool play) {
 	}
 
 	if (!sfxinf) {
+		return;
+	}
+
+	// Black Gate assigns a field loop to the unused smokebomb too.
+	// A pickup lying on the ground must stay quiet until activated.
+	if (obj->get_shapenum() == 769 && obj->get_framenum() == 0 && GAME_BG && Game::get_modtitle().empty()) {
+		stop();
 		return;
 	}
 
@@ -250,7 +285,22 @@ void Shape_sfx::update(bool play) {
 	for (size_t i = 0; i < channel.size(); i++) {
 		if (play && channel[i] == -1 && sfxnum[i] > -1) {    // First time?
 			// Start playing.
-			channel[i] = Audio::get_ptr()->play_sound_effect(sfxnum[i], obj, volume, rep[i]);
+			const int shape = obj->get_shapenum();
+			int level = volume;
+			if ((shape == 335 || (shape == 334 && GAME_BG)) && Relit_sounds::supported_game()) {
+				// Dozens of swamp patches can bubble in the same frame.
+				// Share a pause across them and leave space for the frogs.
+				static unsigned int last = 0, gap = 0;
+				const unsigned int now = Game::get_ticks();
+				if (now - last < gap || Relit_sounds::frog_recently_called()) {
+					continue;
+				}
+				last = now;
+				gap = 1400 + now % 900;
+				level /= 3;
+			}
+			const int sample = Audio::action_sfx("shape", shape, sfxnum[i]);
+			channel[i] = Audio::get_ptr()->play_sound_effect(sample, obj, level, rep[i]);
 		} else if (channel[i] != -1) {
 			if (halt) {
 				Audio::get_ptr()->stop_sound_effect(channel[i]);

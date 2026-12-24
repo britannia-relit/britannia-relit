@@ -170,9 +170,9 @@ class Approach_actor_action : public Path_walking_actor_action {
 	Tile_coord       orig_dest_pos;     // Dest_obj's pos. when we start.
 	int              cur_step;          // Count steps.
 	int              check_step;        // Check at this step.
-	bool             for_projectile;    // Check for proj. path.
+	bool             check_path;        // Require a clear line of attack.
 public:
-	Approach_actor_action(PathFinder* p, Game_object* d, int gdist = -1, bool for_proj = false);
+	Approach_actor_action(PathFinder* p, Game_object* d, int gdist = -1, bool require_clear_path = false);
 	static Approach_actor_action* create_path(const Tile_coord& src, Game_object* dest, int gdist, Pathfinder_client& cost);
 	// Handle time event.
 	int handle_event(Actor* actor) override;
@@ -247,6 +247,18 @@ class Frames_actor_action : public Actor_action {
 	Game_object_weak sound_src;         // Optional custom sound source
 	bool             sound_played = false;
 
+protected:
+	// Keep the animation clock when turning during a wind-up.
+	bool replace_remaining(const signed char* replacement, size_t count) {
+		if (count != frames.size()) {
+			return false;
+		}
+		for (size_t i = index; i < count; ++i) {
+			frames[i] = replacement[i];
+		}
+		return true;
+	}
+
 public:
 	Frames_actor_action(
 			const signed char* f, int c, int spd = 200, Game_object* o = nullptr, int sfx = -1, int vol = 255, int rep = 0,
@@ -258,6 +270,9 @@ public:
 
 	// Handle time event.
 	int handle_event(Actor* actor) override;
+
+	// Render-only interpolation between the queued combat frames.
+	int swing_pose(int frame, long remaining, bool cyclops) const;
 
 	size_t get_index() const {
 		return index;

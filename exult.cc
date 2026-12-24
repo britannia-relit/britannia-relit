@@ -50,6 +50,7 @@
 #include "screencap.h"
 #include "sleeplapse.h"
 #include "tactical.h"
+#include "worldeditor.h"
 #include "crc.h"
 #include "drag.h"
 #include "effects.h"
@@ -1371,14 +1372,20 @@ static void Handle_events() {
 	// shown (nothing moving), the old wait, so an idle game stays idle.
 	int vsync = 1;
 	config->value("config/video/vsync", vsync, vsync);
+	// Live frame consumers pace their own displays. With desktop vsync
+	// disabled, avoid adding the idle delay to every streamed frame.
+	const char* output = SDL_getenv("EXULT_RGBD");
+	const bool  streaming = output && *output;
 	uint32 shown_before = gwin->blits;
 	while (!quitting_time) {
 #ifdef USE_EXULTSTUDIO
 		Server_delay();    // Handle requests.
 #else
-		if (vsync && gwin->blits != shown_before) {
+		if ((vsync || streaming) && gwin->blits != shown_before) {
 			SDL_PumpEvents();
-			SDL_Delay(1);
+			if (!streaming) {
+				SDL_Delay(1);
+			}
 		} else {
 			Delay();    // Wait a fraction of a second.
 		}
@@ -1426,12 +1433,15 @@ static void Handle_events() {
 			gwin->get_tqueue()->activate(ticks);
 			gwin->prof_logic = int((SDL_GetPerformanceCounter() - t0) * 1000000 / SDL_GetPerformanceFrequency());
 		}
-		Tactical::tick(ticks);    // Tactical combat: engagement, deferred resume.
+		const bool editing_paused = World_editor::paused();
+		if (!editing_paused) {
+			Tactical::tick(ticks);    // Tactical combat: engagement, deferred resume.
+		}
 
 		// Moved this out of the animation loop, since we want movement to be
 		// more responsive. Also, if the step delta is only 1 tile,
 		// always check every loop
-		if ((!gwin->is_moving() || gwin->get_step_tile_delta() == 1) && gwin->main_actor_can_act_charmed()) {
+		if (!editing_paused && (!gwin->is_moving() || gwin->get_step_tile_delta() == 1) && gwin->main_actor_can_act_charmed()) {
 			int       x  = Mouse::mouse()->get_mousex();
 			int       y  = Mouse::mouse()->get_mousey();
 			const int ms = SDL_GetMouseState(nullptr, nullptr);
@@ -1473,9 +1483,12 @@ static void Handle_events() {
 
 		// Smooth walking: people walking, and the view following them.
 		gwin->update_smooth_walk(SDL_GetTicks());
+		Relit_sounds::update_footsteps();
 		gwin->update_hover(SDL_GetTicks());
 		gwin->update_clock();
-		gwin->update_wildlife(SDL_GetTicks());
+		if (!editing_paused) {
+			gwin->update_wildlife(SDL_GetTicks());
+		}
 
 		// Lerping stuff...
 		const int lerp    = gwin->is_lerping_enabled();
@@ -1559,7 +1572,11 @@ static void Handle_events() {
 			Mouse::mouse()->set_speed_cursor();
 			Mouse::mouse_update = true;
 		}
-		Mouse::mouse()->show();    // Re-display mouse.
+		if (World_editor::paint()) {
+			Mouse::mouse()->hide();
+		} else {
+			Mouse::mouse()->show();
+		}
 		gwin->rotatecolours();
 
 		if (!gwin->show() &&          // Blit to screen if necessary.
@@ -1750,6 +1767,9 @@ static void Handle_event(SDL_Event& event) {
 		default:
 			break;
 		}
+	}
+	if (!dragging && World_editor::handle(event)) {
+		return;
 	}
 	// Tactical combat, paused: orders by key, and world clicks pick members
 	// and targets. Gumps (and the gump mode) keep their own input.

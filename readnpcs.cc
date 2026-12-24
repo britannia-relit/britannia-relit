@@ -107,7 +107,7 @@ void Game_window::read_npcs() {
 			nfile.skip(1);    // Read 1 ahead to test.
 			bool okay = nfile.good();
 			nfile.skip(-1);
-			while (okay && cnt--) {
+			for (int index = 0; okay && index < cnt; ++index) {
 				// Read ahead to get shape.
 				nfile.skip(2);
 				const unsigned short shnum = nfile.read2() & 0x3ff;
@@ -120,6 +120,7 @@ void Game_window::read_npcs() {
 				const Game_object_shared new_monster = Monster_actor::create(shnum);
 				auto*                    act         = static_cast<Monster_actor*>(new_monster.get());
 				act->read(&nfile, -1, false, fix_unused);
+				act->save_index = index;
 				act->set_schedule_loc(act->get_tile());
 				act->restore_schedule();
 				cycle_load_palette();
@@ -171,6 +172,7 @@ void Game_window::write_npcs() {
 		nfile.write2(0);    // Write 0 as a place holder.
 		for (Monster_actor* mact = Monster_actor::get_first_in_world(); mact; mact = mact->get_next_in_world()) {
 			if (!mact->is_dead()) {    // Alive?
+				mact->save_index = cnt;
 				mact->write(&nfile);
 				cnt++;
 			}

@@ -229,24 +229,24 @@ void Spell_button::double_clicked(int x, int y) {
 	static_cast<Spelltype_gump*>(parent)->do_spell(spell);
 }
 
-/*
- *  Figure the availability of the spells.
- */
+Actor* Spellbook_gump::caster() const {
+	// Resolve again on activation in case the book changed hands.
+	Actor* owner = book->get_outermost()->as_actor();
+	return owner && owner->is_in_party() ? owner : gwin->get_main_actor();
+}
 
 void Spellbook_gump::set_avail() {
 	int i;    // Init.
 	for (i = 0; i < 9 * 8; i++) {
 		avail[i] = 0;
 	}
-	if (book_owner == book) {
-		return;    // Nobody owns it.
-	}
+	Actor* actor = caster();
 	int reagent_counts[NREAGENTS];    // Count reagents.
 	int r;
 	for (r = 0; r < NREAGENTS; r++) {    // Count, by frame (frame==bit#).
-		reagent_counts[r] = book_owner->count_objects(REAGENTS, c_any_qual, r);
+		reagent_counts[r] = actor->count_objects(REAGENTS, c_any_qual, r);
 	}
-	const bool has_ring = book->has_ring(gwin->get_main_actor());
+	const bool has_ring = book->has_ring(actor);
 	for (i = 0; i < 9 * 8; i++) {    // Now figure what's available.
 		avail[i] = 10000;            // 'infinite'.
 		if (has_ring) {
@@ -275,8 +275,6 @@ Spellbook_gump::Spellbook_gump(Spellbook_object* b) : Spelltype_gump(SPELLBOOK),
 	const int lpagex  = 43;
 	const int rpagex  = 137;
 	const int lrpagey = 25;
-	// Get book's top owner.
-	book_owner = book->get_outermost();
 	set_avail();                  // Figure spell counts.
 	if (book->bookmark >= 0) {    // Set to bookmarked page.
 		page = Get_circle(book->bookmark);
@@ -336,17 +334,19 @@ void Spellbook_gump::do_spell(int spell) {
 			book->add_spell(spell);
 		}
 		gwin->paint();
-	} else
+		return;
+	}
 #endif
-			if (!book->can_do_spell(gwin->get_main_actor(), spell))
+	Actor* actor = caster();
+	if (!actor->can_act() || !actor->can_act_charmed() || !book->can_do_spell(actor, spell)) {
 		Mouse::mouse()->flash_shape(Mouse::redx);
-	else {
+	} else {
 		Spellbook_object* save_book = book;
 		close();    // We've just been deleted!
 		gwin->paint();
 		gwin->show();
 		// Don't need to check again.
-		save_book->do_spell(gwin->get_main_actor(), spell, true);
+		save_book->do_spell(actor, spell, true);
 		// Close all gumps so animations can
 		//   start.
 		gumpman->close_all_gumps();

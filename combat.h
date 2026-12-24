@@ -23,11 +23,48 @@
 
 #include "schedule.h"
 
-#include <list>
+#	include <algorithm>
+#	include <list>
 
 class Actor;
 class Game_object;
 class Spellbook_object;
+class Weapon_info;
+class Ammo_info;
+
+// Use one weapon profile for pathfinding, attack selection and the tactical HUD.
+struct Combat_range {
+	int  reach;        // Raw weapon or natural reach.
+	int  limit;        // Includes the thrower's strength and skill.
+	bool projectile;
+	bool through_walls;
+	bool physical;    // Ordinary shots use the projectile's actual flight path.
+
+	static bool physical_missile(const Weapon_info* weapon, const Ammo_info* ammo);
+
+	Combat_range(Game_object* actor, int weapon_shape, const Weapon_info* weapon, bool casting = false);
+
+	bool ranged(int distance) const {
+		return projectile || distance > reach;
+	}
+
+	// Keep the original melee/throw boundary. A dagger two tiles
+	// away must close the gap, never turn a short swing into a throw.
+	int approach_distance(int distance, bool actor_target) const {
+		if (projectile || (distance > reach && limit > reach) || !actor_target) {
+			return limit;
+		}
+		return std::min(reach, 1);
+	}
+
+	bool in_range(Game_object* actor, Game_object* target, int distance) const;
+
+	bool needs_clear_path(int distance) const {
+		return !through_walls || !ranged(distance);
+	}
+
+	bool clear(Game_object* actor, Game_object* target, int distance) const;
+};
 
 /*
  *	Combat Music:
@@ -70,19 +107,32 @@ protected:
 	Game_object*                weapon;
 	int                         weapon_shape;    // Weapon's shape in shapes.vga.
 	Spellbook_object*           spellbook;       // If readied.
-	// Ranges in tiles.
-	//   0 means not applicable.
-	bool          no_blocking;       // Weapon/ammo goes through walls.
 	unsigned char yelled;            // Yell when first opponent targeted.
 	bool          started_battle;    // 1st opponent targeted.
 	unsigned char fleed;             // Incremented when fleeing.
 	bool          can_yell;
 	int           failures;         // # failures to find opponent.
+	int           blocked_tries = 0;
+	unsigned int  passing_checks = 0;
+	unsigned int  aim_checks = 0;
+	bool          regrouped = false;
+	bool          repositioned  = false;    // At most one voluntary move per attack.
 	unsigned int  teleport_time;    // Next time we can teleport.
+	Game_object_weak shot_target;      // A prepared shot cannot switch victims.
+	int           prepared_spell = -1;
+	bool          waiting_for_supplies = false;
+	Game_object_weak last_spell_target;
+	int           last_status_spell = -1;
+	unsigned long retry_spell_at = 0;
+	bool          suitable_spell_target(Actor* target) const;
+	void          remember_spell_target(Actor* target);
+	int           shot_bearing = 0;
+	unsigned int  last_stagger = 0;
+	bool          staggered = false;
+	int           target_alignment = -1;
 	unsigned int  summon_time;
 	unsigned int  invisible_time;
 	unsigned int  dex_points;        // Need these to attack.
-	unsigned int  strike_blocked;    // # failures to get a clear path to strike.
 	int           alignment;         // So we can tell if it changed.
 	bool          spell_cast;        // A spell was just cast (tactical pause).
 
@@ -94,27 +144,26 @@ protected:
 	// Find attacker of protected member.
 	std::list<Game_object_weak>::iterator find_weakest_opponent();
 	std::list<Game_object_weak>::iterator find_strongest_opponent();
-	std::list<Game_object_weak>::iterator find_nearest_opponent();
+	std::list<Game_object_weak>::iterator find_nearest_opponent(bool flank = false);
 	std::list<Game_object_weak>::iterator find_random_opponent();
-	std::list<Game_object_weak>::iterator find_attacked_opponent();
-	std::list<Game_object_weak>::iterator find_protected_attacker();
+	std::list<Game_object_weak>::iterator find_protected_attacker(bool announce = true);
 	Game_object*                          find_foe(int mode);    // Find a new opponent.
 	Game_object*                          find_foe();
 	// Back off when being attacked.
 	static void       back_off(Actor* npc, Game_object* attacker);
-	void              approach_foe(bool for_projectile = false);    // Approach foe.
-	void              wander_for_attack();
+	void              approach_foe();
 	void              start_strike();
+	bool              should_retreat() const;
 	void              run_away();
-	Spellbook_object* readied_spellbook();
 	// Tactical mode: act on the player's standing order. True if handled.
 	bool         follow_order();
-	Game_object* find_foe_in_reach();
+	Game_object* find_foe_in_reach(bool immediate_threat = false);
 
 public:
 	Combat_schedule(Actor* n, Schedule_types prev_sched);
 	static void monster_died();    // Checks for victory.
-	static void stop_attacking_npc(Game_object* npc);
+	static void stop_attacking_npc(Game_object* npc, bool changed_sides = false);
+	static bool retreating(Actor* actor);
 	static void stop_attacking_invisible(Game_object* npc);
 	void        now_what() override;      // Npc calls this when it's done
 	void        im_dormant() override;    // Npc calls this when it goes dormant.
@@ -135,11 +184,15 @@ public:
 	}
 
 	unsigned int attack_cost() const;
+	void         interrupt_swing(bool refund);
+	void         cancel_attack();
+	static void spell_interrupted(Actor* caster, const char* cause, bool paid = false);
+	bool         swinging_at(Actor* victim) const;
+	bool         exposed_to(Actor* attacker) const;
+	Game_object* prepared_shot() const;
 
 	// Staggered by a heavy blow: the gauge loses 'points'.
-	void stagger(unsigned int points) {
-		dex_points = dex_points > points ? dex_points - points : 0;
-	}
+	bool stagger(unsigned int points);
 
 	bool gauge_full() const {
 		return dex_points >= attack_cost();

@@ -25,6 +25,8 @@
 #endif
 
 #include "actors.h"
+#include "actor-space.h"
+#include "worldpeople.h"
 
 #include "Astar.h"
 #include "Audio.h"
@@ -585,14 +587,12 @@ bool Actor::ready_best_weapon() {
 		ready_best_shield();
 		return true;    // Already have one.
 	}
-	// Check for spellbook.
-	Game_object* obj = get_readied(lhand);
-	if (obj && obj->get_info().get_shape_class() == Shape_info::spellbook) {
-		if ((static_cast<Spellbook_object*>(obj))->can_do_spell(this)) {
-			ready_best_shield();
-			return true;
-		}
+	if (Spellbook_object::readied_attack(this)) {
+		ready_best_shield();
+		return true;
 	}
+	// A caster who ran out of supplies should keep fighting from range.
+	const bool ranged_backup = is_in_party() && Spellbook_object::readied_attack(this, false);
 	Game_object_vector vec;    // Get list of all possessions.
 	vec.reserve(50);
 	get_objects(vec, c_any_shapenum, c_any_qual, c_any_framenum);
@@ -614,7 +614,7 @@ bool Actor::ready_best_weapon() {
 			continue;
 		}
 		const Weapon_info* winf = info.get_weapon_info();
-		if (!winf) {
+		if (!winf || (ranged_backup && winf->get_uses() != Weapon_info::ranged)) {
 			continue;    // Not a weapon.
 		}
 		Game_object* ammo_obj = nullptr;
@@ -823,6 +823,13 @@ void Actor::change_frame(int frnum) {
 			frnum = (frnum & 48) | Actor::standing;
 		}
 	}
+	// A stationary turn can exchange the long and short sides of a
+	// creature. Keep its current facing until the new footprint is free.
+	if (on_map && ((oldf ^ frnum) & 32) && get_info().get_3d_xtiles(oldf) != get_info().get_3d_xtiles(frnum)
+		&& schedule_type == Schedule::combat && can_act() && !in_usecode_control()
+		&& actor_space::blocked(this, get_tile(), frnum)) {
+		return;
+	}
 	rest_time = 0;
 	set_frame(frnum);
 	if (on_map) {
@@ -941,11 +948,11 @@ inline void Actor::movef(Map_chunk* old_chunk, Map_chunk* new_chunk, int new_sx,
 				  << std::endl;
 	}
 	// Smooth walking: a step (a tile or two) is drawn as moving there, from
-	// where it's drawn now.  (Only the party, unless set for everyone:
-	// others keep the old step from tile to tile.)
+	// where it's drawn now. The opt-in creature animation also needs pixel travel
+	// when the general setting is party only.
 	if (gwin->is_smooth_walk() && old_chunk && !is_pos_invalid()
 		&& (gwin->is_smooth_walk_all() || this == gwin->get_main_actor() || this == gwin->get_camera_actor()
-			|| is_in_party())) {
+			|| is_in_party() || gwin->creature_motion(this))) {
 		const Uint32     now = SDL_GetTicks();
 		const Tile_coord old = get_tile();
 		const int        ntx = new_chunk->get_cx() * c_tiles_per_chunk + new_sx;
@@ -976,6 +983,17 @@ inline void Actor::movef(Map_chunk* old_chunk, Map_chunk* new_chunk, int new_sx,
 			walk_side       = dty == 0 && dz == 0 && dtx != 0 ? (dtx < 0 ? 1 : -1) : 0;
 			const int pace  = frame_time > 0 ? frame_time : gwin->get_std_delay();
 			const int since = int(now - walk_last);
+			// Start on the path's first foot, then follow the distance drawn
+			// across tile boundaries and turns.
+			if (this == gwin->get_main_actor()) {
+				const int pose = new_frame & 15;
+				if (frame_time < gwin->get_std_delay() || (pose != step_left_frame && pose != step_right_frame)
+					|| (!dtx && !dty) || gwin->get_moving_barge()) {
+					walk_phase = -1;
+				} else if (walk_phase < 0 || !is_walk_offset(last)) {
+					walk_phase = pose == step_left_frame ? c_tilesize * 100 : 0;
+				}
+			}
 			// Companions following the Avatar have no pace of their own: they
 			// step as it does, twice in a standard delay when it runs.  Their
 			// glide takes its pace from the steps, however close together
@@ -1010,6 +1028,7 @@ inline void Actor::movef(Map_chunk* old_chunk, Map_chunk* new_chunk, int new_sx,
 			gwin->add_walker(this);
 		} else {
 			walk_dur  = 0;    // A jump.
+			walk_phase = -1;
 			drawn_set = false;
 		}
 	}
@@ -1060,16 +1079,29 @@ void Actor::snap_walk_offset(Uint32 now, Uint32 last, const Actor* cam, int lock
 		auto whole = [](float rel, int was, bool keep) {
 			return keep && std::abs(rel - float(was)) < 0.8f ? was : int(std::lround(rel));
 		};
-		if (lock & 1) {
+		// Once an axis has settled, camera rounding must not move the
+		// actor a pixel outside the corridor reserved for this step.
+		if ((lock & 1) && dx != 0) {
 			held_x = whole(float(tx) + fx - cfx, held_x, had && (held & 1));
 			dx     = held_x + cdx - tx;
 			holding |= 1;
 		}
-		if (lock & 2) {
+		if ((lock & 2) && dy != 0) {
 			held_y = whole(float(ty) + fy - cfy, held_y, had && (held & 2));
 			dy     = held_y + cdy - ty;
 			holding |= 2;
 		}
+	}
+	if (walk_phase >= 0) {
+		// movef already rebased the previous drawing to the new tile.
+		// Count only pixels the player sees, once for a diagonal, and
+		// compensate for the quicker east/west steps.
+		const bool had = drawn_set && drawn_at == last;
+		const int mx = dx - (had ? drawn_dx : int(walk_dx));
+		const int my = dy - (had ? drawn_dy : int(walk_dy));
+		const int travel = std::max(std::abs(mx), std::abs(my));
+		const int scale = walk_side ? gwin->get_walk_sideways() : 100;
+		walk_phase = (walk_phase + travel * scale) % (2 * c_tilesize * 100);
 	}
 	held      = holding;
 	drawn_dx  = dx;
@@ -1641,6 +1673,13 @@ void Actor::follow(const Actor* leader) {
 	if (Actor::is_dead() || !can_act()) {
 		return;    // Not when dead, paralyzed, or asleep.
 	}
+	// A stopped party needs at most one local adjustment. Avoid
+	// launching a second walk back into the group after a teleport.
+	if (party_id >= 0 && leader == gwin->get_main_actor() && !leader->is_moving() && !is_moving()
+		&& distance(leader) <= (gwin->walk_in_formation ? std::max(6, Party_manager::trail_gap(party_id) + 1) : 4)) {
+		Party_manager::make_room(this);
+		return;
+	}
 	// Formation steps already keep nearby companions on the Avatar's route.
 	// Don't launch a second walk to the cursor when a short segment ends.
 	if (party_id >= 0 && gwin->is_smooth_walk() && gwin->walk_in_formation && leader == gwin->get_main_actor()
@@ -2096,7 +2135,10 @@ void Actor::set_schedule_type(
 			schedule = std::make_unique<Hound_schedule>(this);
 			break;
 		case Schedule::loiter:
-			schedule = std::make_unique<Loiter_schedule>(this);
+			schedule = World_people::routine_for(this);
+			if (!schedule) {
+				schedule = std::make_unique<Loiter_schedule>(this);
+			}
 			break;
 		case Schedule::graze:    // For now.
 			schedule = std::make_unique<Graze_schedule>(this);
@@ -2317,6 +2359,41 @@ void Actor::set_effective_alignment(int newalign) {
 	}
 }
 
+// The front boot reaches the end of the sprite in the south frames,
+// the trailing boot in the north frames. East/west are their reflections.
+// As the body passes the planted foot, take up two pixels at the knee.
+// Keep the torso, arm and weapon on the unmodified walking frame.
+static void paint_walking_avatar(Actor* actor, Image_buffer8* win, int x, int y, int phase) {
+	const int frame = actor->get_framenum();
+	const bool sideways = (frame & 32) != 0;
+	constexpr int stride = c_tilesize * 100;
+	const int progress = phase % stride;
+	const int bend = (frame & 16) ? progress : stride - progress;
+	const int tuck = int(bend >= 3 * stride / 8) + int(bend >= 5 * stride / 8);
+	const auto* shape = actor->get_shape();
+	if (!tuck || !shape || !shape->is_rle() || shape->get_width() < 20 || shape->get_height() < 20) {
+		actor->paint_shape(x, y, true);
+		return;
+	}
+	const auto saved = win->SaveClip();
+	const int edge = sideways ? x + shape->get_xright() : y + shape->get_ybelow();
+	auto band = [&](int start, int end, int offset) {
+		TileRect clip = saved.Rect();
+		int& pos = sideways ? clip.x : clip.y;
+		int& len = sideways ? clip.w : clip.h;
+		const int stop = std::min(pos + len, end);
+		pos = std::max(pos, start);
+		len = stop - pos;
+		if (len > 0) {
+			win->set_clip(clip.x, clip.y, clip.w, clip.h);
+			actor->paint_shape(x - (sideways ? offset : 0), y - (sideways ? 0 : offset), true);
+		}
+	};
+	band(sideways ? saved.Rect().x : saved.Rect().y, edge - 6, 0);
+	band(edge - 6, edge - 4, 1);
+	band(edge - 4, edge + 1 - tuck, tuck);
+}
+
 /*
  *  Render.
  */
@@ -2328,11 +2405,17 @@ void Actor::paint() {
 		int yoff;
 		gwin->get_shape_location(this, xoff, yoff);
 		const bool invis = flags & (1L << Obj_flags::invisible);
+		Shape_frame* pose = !invis ? gwin->creature_frame(this) : nullptr;
 		if (invis && party_id < 0 && npc_num != 0) {
 			return;    // Don't render invisible NPCs not in party.
 		} else if (invis) {
 			paint_invisible(xoff, yoff);
-		} else {
+		} else if (pose) {
+			sman->paint_shape(xoff, yoff, pose, true);
+		} else if (walk_phase >= 0 && GAME_BG && gwin->is_smooth_walk() && !get_flag(Obj_flags::polymorph)
+				   && ((get_framenum() & 15) == step_left_frame || (get_framenum() & 15) == step_right_frame)) {
+			paint_walking_avatar(this, gwin->get_win()->get_ib8(), xoff, yoff, walk_phase);
+		} else if (!World_people::paint(this, xoff, yoff)) {
 			paint_shape(xoff, yoff, true);
 		}
 
@@ -2347,22 +2430,25 @@ void Actor::paint() {
 			Game_render::apply_aura(s, hue, 22);
 			ib->set_gstamp(s);
 		}
-		if (hit) {    // Want a momentary red outline.
-			ShapeID::paint_outline(xoff, yoff, HIT_PIXEL);
+		auto outline = [&](Pixel_colors pixel) {
+			sman->paint_outline(xoff, yoff, pose ? pose : get_shape(), pixel);
+		};
+		if (hit || deflected) {
+			outline(hit ? HIT_PIXEL : DEFLECT_PIXEL);
 		} else if (
 				flags
 				& ((1L << Obj_flags::protection) | (1L << Obj_flags::poisoned) | (1 << Obj_flags::cursed)
 				   | (1 << Obj_flags::charmed) | (1 << Obj_flags::paralyzed))) {
 			if (flags & (1L << Obj_flags::charmed)) {
-				ShapeID::paint_outline(xoff, yoff, CHARMED_PIXEL);
+				outline(CHARMED_PIXEL);
 			} else if (flags & (1L << Obj_flags::paralyzed)) {
-				ShapeID::paint_outline(xoff, yoff, PARALYZE_PIXEL);
+				outline(PARALYZE_PIXEL);
 			} else if (flags & (1L << Obj_flags::protection)) {
-				ShapeID::paint_outline(xoff, yoff, PROTECT_PIXEL);
+				outline(PROTECT_PIXEL);
 			} else if (flags & (1L << Obj_flags::cursed)) {
-				ShapeID::paint_outline(xoff, yoff, CURSED_PIXEL);
+				outline(CURSED_PIXEL);
 			} else {
-				ShapeID::paint_outline(xoff, yoff, POISON_PIXEL);
+				outline(POISON_PIXEL);
 			}
 		}
 		ib->set_gstamp(prev);
@@ -2537,6 +2623,9 @@ void Actor::activate(int event) {
 		if (event == 1 && avatar && avatar != this && distance(avatar) <= 14) {
 			turn_towards(avatar, true);
 			avatar->turn_towards(this, true);
+		}
+		if (World_people::talk(this, event)) {
+			return;
 		}
 		// Failed copy-protection?
 		if (gwin->failed_copy_protection()) {
@@ -2800,6 +2889,13 @@ void Actor::set_npc_name(const char* n) {
 	name = n;
 }
 
+// Dropping the animation alone leaves the combat schedule at impact.
+static void cancel_pending_attack(Actor* actor) {
+	if (auto* combat = dynamic_cast<Combat_schedule*>(actor->get_schedule())) {
+		combat->cancel_attack();
+	}
+}
+
 /*
  *  Set property.
  */
@@ -2864,13 +2960,22 @@ void Actor::set_property(int prop, int val) {
 			clear_type_flag(tf_sex);
 		}
 		break;
-	case health:
-		if (val > properties[prop]) {
+	case health: {
+		const int old = properties[prop];
+		if (val > old) {
 			clear_type_flag(Actor::tf_bleeding);    // Stop bleeding.
 		}
-		Tactical::note_health(this, properties[prop], val);
+		const bool knocked_out = val <= 0 && old > 0;
+		if (knocked_out) {
+			cancel_pending_attack(this);
+		}
 		properties[prop] = val;
+		Tactical::note_health(this, old, val);
+		if (knocked_out && schedule && gwin->in_combat()) {
+			Tactical::note_member_down(this, "is unconscious");
+		}
 		break;
+	}
 	default:
 		if (prop >= 0 && prop < missile_weapon) {
 			properties[prop] = val;
@@ -2911,13 +3016,18 @@ void Actor::end_casting_mode(int delay) {
 }
 
 /*
- *  A class whose whole purpose is to clear the 'hit' flag.
+ *  Clear only the most recent impact on this actor.
  */
 class Clear_hit : public Time_sensitive {
 	Game_object_weak actor;
+	unsigned int     serial;
 
 public:
-	Clear_hit(Actor* a) : actor(weak_from_obj(a)) {}
+	Clear_hit(Actor* a, bool block) : actor(weak_from_obj(a)), serial(++a->flash_serial) {
+		a->hit       = !block;
+		a->deflected = block;
+		a->add_dirty();
+	}
 
 	void handle_event(unsigned long curtime, uintptr udata) override;
 };
@@ -2925,8 +3035,9 @@ public:
 void Clear_hit::handle_event(unsigned long curtime, uintptr) {
 	ignore_unused_variable_warning(curtime);
 	const Actor_shared a = std::static_pointer_cast<Actor>(actor.lock());
-	if (a) {
-		a->hit = false;
+	if (a && a->flash_serial == serial) {
+		a->hit       = false;
+		a->deflected = false;
 		a->add_dirty();
 	}
 	delete this;
@@ -3023,7 +3134,7 @@ void Actor::fight_back(Game_object* attacker) {
 				}
 				// To reduce the guard pile-up.
 				lastcall = curtime;
-				gwin->attack_avatar(numguards, align);
+				gwin->attack_avatar(numguards, align, npc);
 			}
 		}
 	}
@@ -3042,6 +3153,20 @@ int Actor::apply_damage(
 		int          type,        // Damage type.
 		int          bias,        // Different combat difficulty.
 		int*         exp) {
+	return apply_weapon_damage(attacker, str, wpoints, type, bias, exp, -1);
+}
+
+int Actor::apply_weapon_damage(Game_object* attacker, int str, int wpoints, int type, int bias, int* exp, int weapon) {
+	// Use the weapon from this hit. A trap or spell can have an owner
+	// whose readied weapon has nothing to do with the damage.
+	const auto deflect = [&]() {
+		int sfx = -1;
+		if (attacker && weapon >= 0) {
+			sfx = Audio::combat_sfx("armor-deflect/" + std::to_string(weapon) + "/source/"
+									+ std::to_string(attacker->get_shapenum()));
+		}
+		Object_sfx::Play(this, sfx >= 0 ? sfx : Audio::combat_sfx("armor-deflect", Audio::game_sfx(5)), 0);
+	};
 	if (exp) {
 		*exp = 0;
 	}
@@ -3077,8 +3202,7 @@ int Actor::apply_damage(
 			armor += info.get_armor();
 			if ((info.get_armor_immunity() & (1 << type)) != 0) {
 				// Armor gives immunity.
-				// Metal clang.
-				Object_sfx::Play(this, Audio::game_sfx(5));
+				deflect();
 				// Attack back anyway.
 				fight_back(attacker);
 				return 0;    // No damage == no powers.
@@ -3109,14 +3233,12 @@ int Actor::apply_damage(
 
 	if (damage <= 0) {
 		// No damage caused.
-		Object_sfx::Play(this, Audio::game_sfx(5));
+		deflect();
 
-		// Flash red outline.
-		hit = true;
-		Tactical::glanced(this, attacker);    // (Sparks: it glanced off.)
-		add_dirty();
-		auto* c = new Clear_hit(this);
-		gwin->get_tqueue()->add(Game::get_ticks() + 200, c, this);
+		// A short silver flash, with no red damage cue on the portrait.
+		Tactical::glanced(this, attacker);
+		auto* c = new Clear_hit(this, true);
+		gwin->get_tqueue()->add(Game::get_ticks() + 120, c, this);
 		// Attack back.
 		fight_back(attacker);
 		return 0;    // No damage == no powers (usually).
@@ -3228,19 +3350,17 @@ int Actor::reduce_health(
 	}
 	// Don't set health yet!! (see tournament below for why)
 	// The following thresholds are exact.
-	if (delta > 0) {    // Blood or a flash, a hit-stop, a stagger.
+	if (delta > 0) {    // Impact feedback. The melee resolver handles hit-stop and stagger.
 		Tactical::struck(this, attacker, delta, type, oldhp, val);
 	}
-	if (this == gwin->get_main_actor() &&
+	if (delta > 0 && this == gwin->get_main_actor() &&
 		// Flash red if Avatar badly hurt.
 		(delta >= maxhp / 3 || oldhp < maxhp / 4 ||
 		 // Or if lightning damage.
 		 type == Weapon_data::lightning_damage)) {
 		gwin->get_pal()->flash_red();
-	} else {
-		hit = true;    // Flash red outline.
-		add_dirty();
-		auto* c = new Clear_hit(this);
+	} else if (delta > 0) {
+		auto* c = new Clear_hit(this, false);
 		gwin->get_tqueue()->add(Game::get_ticks() + 200, c, this);
 	}
 	if (oldhp >= maxhp / 2 && val < maxhp / 2 && rand() % 2 != 0) {
@@ -3293,7 +3413,15 @@ int Actor::reduce_health(
 	// Doing this here simplifies the tournament code, above.
 	properties[static_cast<int>(health)] = val;
 	Tactical::note_health(this, oldhp, val);
-	const bool defeated                  = is_dying() || (val <= 0 && oldhp > 0);
+	// One yelp at the first collapse, even if a later blow finishes the wolf.
+	if (oldhp > 0 && val <= 0 && Relit_sounds::is_wolf(get_shapenum())) {
+		Relit_sounds::wolf_down(this);
+	}
+	// Sleep-immune monsters cannot enter the unconscious pose. Let
+	// ordinary hostiles use their existing death, loot and XP handling.
+	const bool collapse = delta > 0 && val <= 0 && (minf->sleep_safe() || minf->power_safe()) && is_tactical_monster();
+	const bool dying    = is_dying() || collapse;
+	const bool defeated = dying || (val <= 0 && oldhp > 0);
 
 	if (defeated && exp) {
 		// Verified: No experience for killing sleeping people.
@@ -3378,11 +3506,15 @@ int Actor::reduce_health(
 	// query this here because die() will reset is_in_party.
 	const bool in_party = is_in_party();
 
-	if (is_dying()) {
+	if (dying) {
 		die(attacker);
 	} else if (val <= 0 && !get_flag(Obj_flags::asleep)) {
+		cancel_pending_attack(this);
 		Combat_schedule::stop_attacking_npc(this);
 		set_flag(Obj_flags::asleep);
+		if (oldhp > 0) {
+			Tactical::note_member_down(this, "is unconscious");
+		}
 	} else if (npc && !target.lock() && !in_party) {
 		set_target(npc, npc->get_schedule_type() != Schedule::duel);
 		set_oppressor(npc->get_npc_num());
@@ -3559,6 +3691,7 @@ void Actor::read_attributes(
  */
 
 void Actor::force_sleep() {
+	cancel_pending_attack(this);
 	flags |= (static_cast<uint32>(1) << Obj_flags::asleep);
 	need_timers()->start_sleep();
 	set_action(nullptr);    // Stop what you're doing.
@@ -3568,19 +3701,43 @@ void Actor::force_sleep() {
 // Want to avoid full include.
 extern bool Bg_dont_wake(Game_window* gwin, Actor* npc);
 
+// Keep automatic spell selection in sync with actual status application.
+bool Actor::immune_to_status(int flag) const {
+	const auto* minf = get_info().get_monster_info_safe();
+	switch (flag) {
+	case Obj_flags::asleep:
+		return minf->sleep_safe() || minf->power_safe() || (gear_powers & (Frame_flags::power_safe | Frame_flags::sleep_safe));
+	case Obj_flags::poisoned:
+		return minf->poison_safe() || (gear_powers & Frame_flags::poison_safe);
+	case Obj_flags::cursed:
+		return minf->curse_safe() || minf->power_safe() || (gear_powers & (Frame_flags::power_safe | Frame_flags::curse_safe));
+	case Obj_flags::charmed:
+		return minf->charm_safe() || minf->power_safe() || (gear_powers & (Frame_flags::power_safe | Frame_flags::charm_safe));
+	case Obj_flags::paralyzed:
+		return minf->paralysis_safe() || minf->power_safe()
+			|| (gear_powers & (Frame_flags::power_safe | Frame_flags::paralysis_safe));
+	default:
+		return false;
+	}
+}
+
 /*
  *  Set flag.
  */
 
 void Actor::set_flag(int flag) {
 	//	cout << "Set flag for NPC " << get_npc_num() << " = " << flag << endl;
-	const Monster_info* minf   = get_info().get_monster_info_safe();
-	Actor*              avatar = gwin->get_main_actor();
+	Actor* avatar = gwin->get_main_actor();
+	// Only announce a transition into incapacity in a live fight. Loading
+	// saved flags, repeated effects and resisted powers must stay silent.
+	const bool disabling = (flag == Obj_flags::asleep || flag == Obj_flags::paralyzed)
+						   && schedule && gwin->in_combat() && is_in_party() && can_act();
 	switch (flag) {
 	case Obj_flags::asleep:
-		if (minf->sleep_safe() || minf->power_safe() || (gear_powers & (Frame_flags::power_safe | Frame_flags::sleep_safe))) {
+		if (immune_to_status(flag)) {
 			return;    // Don't do anything.
 		}
+		cancel_pending_attack(this);
 		// Avoid waking Penumbra.
 		if (schedule_type == Schedule::sleep && Bg_dont_wake(gwin, this)) {
 			break;
@@ -3594,7 +3751,7 @@ void Actor::set_flag(int flag) {
 		lay_down(false);        // Lie down.
 		break;
 	case Obj_flags::poisoned:
-		if (minf->poison_safe() || (gear_powers & Frame_flags::poison_safe)) {
+		if (immune_to_status(flag)) {
 			return;    // Don't do anything.
 		}
 		need_timers()->start_poison();
@@ -3606,25 +3763,25 @@ void Actor::set_flag(int flag) {
 		need_timers()->start_might();
 		break;
 	case Obj_flags::cursed:
-		if (minf->curse_safe() || minf->power_safe() || (gear_powers & (Frame_flags::power_safe | Frame_flags::curse_safe))) {
+		if (immune_to_status(flag)) {
 			return;    // Don't do anything.
 		}
 		need_timers()->start_curse();
 		break;
 	case Obj_flags::charmed:
-		if (minf->charm_safe() || minf->power_safe() || (gear_powers & (Frame_flags::power_safe | Frame_flags::charm_safe))) {
+		if (immune_to_status(flag)) {
 			return;    // Don't do anything.
 		}
 		need_timers()->start_charm();
 		// Actual alignment shift must be done elsewhere.
-		Combat_schedule::stop_attacking_npc(this);
+		Combat_schedule::stop_attacking_npc(this, true);
 		set_target(nullptr);    // Need new opponent if in combat.
 		break;
 	case Obj_flags::paralyzed:
-		if (minf->paralysis_safe() || minf->power_safe()
-			|| (gear_powers & (Frame_flags::power_safe | Frame_flags::paralysis_safe))) {
+		if (immune_to_status(flag)) {
 			return;    // Don't do anything.
 		}
+		cancel_pending_attack(this);
 		fall_down();
 		need_timers()->start_paralyze();
 		break;
@@ -3667,6 +3824,9 @@ void Actor::set_flag(int flag) {
 	} else if (flag >= 32 && flag < 64) {
 		flags2 |= (static_cast<uint32>(1) << (flag - 32));
 	}
+	if (disabling) {
+		Tactical::note_member_down(this, flag == Obj_flags::asleep ? "was put to sleep" : "is paralysed");
+	}
 	// Update stats if open.
 	if (gumpman->showing_gumps()) {
 		gwin->set_all_dirty();
@@ -3690,6 +3850,7 @@ void Actor::set_type_flag(int flag) {
  */
 
 void Actor::clear_flag(int flag) {
+	const bool was_charmed = flag == Obj_flags::charmed && get_flag(Obj_flags::charmed);
 	//	cout << "Clear flag for NPC " << get_npc_num() << " = " << flag << endl;
 	if (flag >= 0 && flag < 32) {
 		flags &= ~(static_cast<uint32>(1) << flag);
@@ -3714,7 +3875,7 @@ void Actor::clear_flag(int flag) {
 		Usecode_script::terminate(this);
 	} else if (flag == Obj_flags::charmed) {
 		reset_effective_alignment();
-		Combat_schedule::stop_attacking_npc(this);
+		Combat_schedule::stop_attacking_npc(this, was_charmed);
 		set_target(nullptr);    // Need new opponent.
 	} else if (flag == Obj_flags::bg_dont_move || flag == Obj_flags::dont_move) {
 		// Start again after a little while
@@ -4118,12 +4279,22 @@ bool Actor::move_aside(
 		Actor* for_actor,    // Moving aside for this one.
 		int    dir           // Direction to avoid (0-7).
 ) {
+	// A follower must never push a companion out of formation or move
+	// the Avatar. Only the player can ask a free companion to yield.
+	if (is_in_party() && for_actor && for_actor->is_in_party()) {
+		return for_actor == gwin->get_main_actor() && Party_manager::make_room(this, dir);
+	}
 	// ++++ FIXME: Ugly workaround: preventing stepping aside in combat
 	// also prevents some cases of double-moving aside that result in
 	// walking through walls or doors.
 	// Also, don't move if the other actor is moving, as this may break
 	// pathfinding.
 	if (get_schedule_type() == Schedule::combat || get_frame_time()) {
+		return false;
+	}
+	// A passing NPC can push a stationary World Builder character off
+	// their post. Wait schedules have no path back. Let the Avatar pass.
+	if (get_schedule_type() == Schedule::wait && for_actor != gwin->get_main_actor() && World_people::get(this)) {
 		return false;
 	}
 	// Do not move aside if sitting, bending over, kneeling or sleeping.
@@ -4220,6 +4391,18 @@ int Actor::is_immune(int type) const {
 
 bool Actor::is_goblin() const {
 	return get_info().is_goblin();
+}
+
+// Leave named, scripted and transformed actors to their encounter rules.
+bool Actor::is_tactical_monster() const {
+	return Tactical::enabled() && (GAME_BG || GAME_SI) && Game::get_modtitle().empty()
+		   && is_monster() && npc_num < 0 && !usecode_assigned && !is_in_party() && !get_flag(Obj_flags::tournament)
+		   && !get_flag(Obj_flags::polymorph) && get_schedule_type() != Schedule::duel
+		   && Combat_schedule::is_enemy(Actor::good, get_effective_alignment()) && !in_usecode_control();
+}
+
+bool Actor::is_tactical_skeleton() const {
+	return get_shapenum() == 528 && is_tactical_monster();
 }
 
 bool Actor::can_see_invisible() const {
@@ -4379,7 +4562,8 @@ int Actor::figure_hit_points(
 	if (wpoints != 0 && !nodamage) {
 		// This may kill the NPC; this comes before powers because no
 		// damage means no powers -- except for the no_damage flag.
-		hits = apply_damage(attacker, Get_effective_prop(npc, Actor::strength, 0), wpoints, type, bias, &expval);
+		hits = apply_weapon_damage(attacker, Get_effective_prop(npc, Actor::strength, 0), wpoints, type, bias, &expval,
+								   weapon_shape);
 	}
 	// Apply weapon powers if needed.
 	// wpoints == 0 ==> some spells that don't hurt (but need to apply powers).
@@ -4409,12 +4593,18 @@ int Actor::figure_hit_points(
 				set_charmed_combat();
 			}
 			if (((powers & Weapon_data::sleep) != 0) && roll_to_win(attint, defint)) {
+				const bool ambushed = !gwin->in_combat() && can_act();
 				set_flag(Obj_flags::asleep);
-				Tactical::note_member_down(this, "was put to sleep");
+				if (ambushed && get_flag(Obj_flags::asleep)) {
+					Tactical::note_member_down(this, "was put to sleep");
+				}
 			}
 			if (((powers & Weapon_data::paralyze) != 0) && roll_to_win(attint, defstr)) {
+				const bool ambushed = !gwin->in_combat() && can_act();
 				set_flag(Obj_flags::paralyzed);
-				Tactical::note_member_down(this, "is paralysed");
+				if (ambushed && get_flag(Obj_flags::paralyzed)) {
+					Tactical::note_member_down(this, "is paralysed");
+				}
 			}
 			if ((powers & Weapon_data::magebane) != 0) {
 				// Magebane weapons (magebane sword, death scythe).
@@ -4597,6 +4787,10 @@ void Actor::die(Game_object* attacker) {
 	//(fixes a resurrection bug).
 	if (is_dead()) {
 		return;
+	}
+	// Scripted kills can skip reduce_health entirely.
+	if (Relit_sounds::is_wolf(get_shapenum()) && !is_knocked_out()) {
+		Relit_sounds::wolf_down(this);
 	}
 	set_action(nullptr);
 	schedule.reset();
@@ -5009,14 +5203,13 @@ bool Main_actor::step(
 	bool       water;
 	bool       poison;    // Get tile info.
 	get_tile_info(this, gwin, nlist, tx, ty, water, poison);
-	if (is_blocked(t, nullptr, force ? MOVE_ALL : 0)) {
-		if (is_really_blocked(t, force)) {
-			if (schedule) {    // Tell scheduler.
-				schedule->set_blocked(t);
-			}
-			stop();
-			return false;
+	if ((is_blocked(t, nullptr, force ? MOVE_ALL : 0) && is_really_blocked(t, force))
+		|| (!force && actor_space::blocked(this, t, frame))) {
+		if (schedule) {    // Tell scheduler.
+			schedule->set_blocked(t);
 		}
+		stop();
+		return false;
 	}
 	if (poison && t.tz == 0) {
 		Actor::set_flag(static_cast<int>(Obj_flags::poisoned));
@@ -5112,6 +5305,7 @@ void Main_actor::switched_chunks(
  */
 
 void Main_actor::move(int newtx, int newty, int newlift, int newmap) {
+	walk_phase = -1;
 	// Store old chunk list.
 	Map_chunk* olist = get_chunk();
 	// Move it.
@@ -5260,7 +5454,12 @@ bool Actor::quake_on_walk() {
 	if (get_info().quake_on_walk()) {
 		qsteps = (qsteps + 1) % 5;
 		if (!qsteps) {    // Time to roll?
-			gwin->get_tqueue()->add(Game::get_ticks() + 10, new Earthquake(2));
+			// Keep the shake, but don't stack full-length earthquakes on every stride.
+			const int step = Audio::combat_sfx("heavy-step");
+			if (step >= 0) {
+				Audio::get_ptr()->play_sound_effect(step, this);
+			}
+			gwin->get_tqueue()->add(Game::get_ticks() + 10, new Earthquake(2, step < 0));
 		}
 		return true;
 	}
@@ -5347,6 +5546,7 @@ void Npc_actor::remove_schedule(int time) {
  */
 
 void Actor::slide_from(int dx, int dy, int ms) {
+	walk_phase = -1;
 	walk_dx    = float(dx);
 	walk_dy    = float(dy);
 	drawn_set  = false;
@@ -5370,6 +5570,26 @@ void Actor::slide_from(int dx, int dy, int ms) {
 
 void Actor::update_stride(Uint32 now) {
 	const int pct = gwin->get_walk_sideways();
+	if (walk_phase >= 0) {
+		// The resting sprite straightens the whole torso. Keep the native
+		// left/right walk continuous until the last visible pixel of travel.
+		const int cur = get_framenum();
+		if ((cur & 15) > step_left_frame || is_dead() || gwin->get_moving_barge()) {
+			walk_phase = -1;
+			return;
+		}
+		int pose = walk_phase < c_tilesize * 100 ? step_right_frame : step_left_frame;
+		if (!is_walk_offset(now) || (!is_moving() && !drawn_dx && !drawn_dy)) {
+			if (!is_walk_offset(now)) {
+				walk_phase = -1;
+			}
+			pose = standing;
+		}
+		if ((cur & 15) != pose) {
+			change_frame(get_dir_framenum(pose));
+		}
+		return;
+	}
 	// A companion following the Avatar step by step takes its steps when the
 	// Avatar does, but is drawn coming after at its own pace: trailing on a
 	// run, catching up when the Avatar stops.  Its legs went by the steps: a
@@ -5522,6 +5742,11 @@ void Npc_actor::update_schedule(
 		int         delay,    // Delay in msecs, or -1 for random.
 		Tile_coord* pos       // Were we want to return to.
 ) {
+	// Active builder routines handle time changes themselves. Keep the
+	// engine's offscreen travel for distant actors.
+	if (!dormant && !pos && World_people::follows_routine(schedule.get())) {
+		return;
+	}
 	Schedule_change* sched = find_schedule_change(hour3);
 	if (sched == nullptr) {
 		// Not found?  Look at prev.
@@ -5675,20 +5900,19 @@ bool Npc_actor::step(
 	bool water;
 	bool poison;    // Get tile info.
 	get_tile_info(this, gwin, nlist, tx, ty, water, poison);
-	if (is_blocked(t, nullptr, force ? MOVE_ALL : 0)) {
-		if (is_really_blocked(t, force)) {
-			if (schedule) {    // Tell scheduler.
-				schedule->set_blocked(t);
-			}
-			stop();
-			// Offscreen, but not in party?
-			if (!gwin->add_dirty(this) && party_id < 0 &&
-				// And > a screenful away?
-				distance(gwin->get_camera_actor()) > 1 + c_screen_tile_size) {
-				dormant = true;    // Go dormant.
-			}
-			return false;    // Done.
+	if ((is_blocked(t, nullptr, force ? MOVE_ALL : 0) && is_really_blocked(t, force))
+		|| (!force && actor_space::blocked(this, t, frame))) {
+		if (schedule) {    // Tell scheduler.
+			schedule->set_blocked(t);
 		}
+		stop();
+		// Offscreen, but not in party?
+		if (!gwin->add_dirty(this) && party_id < 0 &&
+			// And > a screenful away?
+			distance(gwin->get_camera_actor()) > 1 + c_screen_tile_size) {
+			dormant = true;    // Go dormant.
+		}
+		return false;    // Done.
 	}
 	if (poison && t.tz == 0) {
 		Actor::set_flag(static_cast<int>(Obj_flags::poisoned));

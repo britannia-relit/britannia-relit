@@ -9,14 +9,8 @@
  *  tile corner a height (world units: a tile is 8 wide, a lift 4 tall),
  *  made from the map itself: low rolling hills in the open, rising towards
  *  the mountains, and level ground round water, swamps and buildings, so
- *  that towns, shores and rivers are as they always were.  Only the
- *  lighting uses it (gamerend.cc): the ground is lit and shaded as sloping,
- *  hills cast shadows, and everything standing on the land is lit where
- *  the land puts it.  Nothing moves on the screen, and nothing the game
- *  itself knows (where things are, what blocks the way) changes.
- *
- *  Heights are made a chunk at a time when first needed, and kept: they
- *  only change when the level or the tuning does (or 'terrain reload').
+ *  that towns, shores and rivers are as they always were.  The renderer uses the resulting heights for
+ *  lighting and projection. Gameplay positions and collision stay flat.
  */
 
 #ifndef TERRAIN_H
@@ -24,7 +18,12 @@
 
 #include "common_types.h"
 
+#include <array>
+#include <bitset>
 #include <iosfwd>
+#include <map>
+#include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -84,7 +83,7 @@ public:
 	// Counts changes to how the land's drawn (made again, raised or not,
 	// shown or not), so the view can keep up (gamewin.cc).
 	int get_changes() const {
-		return changes;
+		return changes + sculpt_revision;
 	}
 
 	bool raise_wanted() const {
@@ -104,6 +103,14 @@ public:
 	// tiles, so they glide up and down slopes), anything else on the average
 	// of the corners under it.
 	int under_object(const Game_object* obj);
+
+	// World Builder layers add signed quarter units to the generated ground.
+	// Keep them separate from the disposable caches and gameplay tile lifts.
+	using Heights = std::map<std::tuple<int, int, int>, int>;    // Map, x, y.
+	void adjust(const Heights& delta, int sign = 1);
+	void clear_offsets();
+	// Ground plus visible edits before projection limits. Water is fixed.
+	std::optional<int> editable_height_q(int tx, int ty);
 
 	// The height at a tile corner (the north-west corner of tile tx, ty),
 	// in quarter world units (0-255).
@@ -191,6 +198,7 @@ private:
 
 	// The land as made (make()), before it's held level round buildings.
 	struct Raw_heights {
+		std::bitset<16 * 16> wet;    // Corners touching water must stay level, even when sculpting.
 		uint16 land[16 * 16];     // Corner heights (quarter units), held level only by water.
 		uint8  desert[16 * 16];   // Coverage of inland dunes, 0-255.
 		uint8  wkeep[16 * 16];    // How far water holds each corner down (255: not at all).
@@ -223,6 +231,13 @@ private:
 		uint64 lev_seen = 0;
 	};
 
+	struct OffsetChunk {
+		std::array<int, 16 * 16> q{};
+		int count = 0;
+	};
+	std::unordered_map<uint64, OffsetChunk> offsets;
+	int sculpt_revision = 0;
+
 	Params tuning;
 	// Map chunks sorted (needs_sort) as of which 'changes'.
 	std::unordered_map<int, int> sorted;
@@ -246,6 +261,7 @@ private:
 	uint64               last_key   = ~uint64(0);
 	const Chunk_heights* last_chunk = nullptr;
 
+	int                  offset_q(int tx, int ty) const;
 	uint64               key_of(int cx, int cy) const;
 	const Chunk_heights& chunk(int cx, int cy);
 	const Chunk_heights& settled(int cx, int cy);

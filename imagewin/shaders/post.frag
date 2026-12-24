@@ -32,6 +32,12 @@ layout(set = 2, binding = 4) uniform sampler3D u_lut;       // The look's table 
 layout(set = 2, binding = 5) uniform sampler2D u_roof;      // Roof map and the lie of the land (frame.glsl).
 layout(set = 2, binding = 6) uniform sampler2D u_depth;     // Height and relief at game resolution.
 
+layout(set = 2, binding = 7) uniform sampler2D u_pixels;    // Subpixel foliage offsets.
+
+layout(set = 2, binding = 8) uniform sampler2D u_ground;   // Effects, ground height and contact.
+layout(set = 2, binding = 9) uniform sampler2D u_palette;
+layout(set = 2, binding = 10) uniform sampler2D u_mask;
+
 #define HAS_ROOFS 1
 #include "frame.glsl"
 #include "land.glsl"
@@ -41,10 +47,6 @@ const vec2 disc[12] = vec2[12](
 		vec2(-0.326, -0.406), vec2(-0.840, -0.074), vec2(-0.696, 0.457), vec2(-0.203, 0.621),
 		vec2(0.962, -0.195), vec2(0.473, -0.480), vec2(0.519, 0.767), vec2(0.185, -0.893),
 		vec2(0.507, 0.064), vec2(0.896, 0.412), vec2(-0.322, -0.933), vec2(-0.792, -0.598));
-
-float surface_z(ivec2 t) {
-	return texelFetch(u_gbuf, t, 0).r * 255.0;
-}
 
 /*
  *  Depth cues for a flat screen: with red/cyan glasses the hills and dunes
@@ -125,14 +127,140 @@ vec2 parallax_uv(vec2 uv) {
 	return (src - view_rect.xy) / view_rect.zw;
 }
 
-vec3 finish(vec2 uv) {
-	uv      = parallax_uv(uv);
+// RGB-D shades once per native pixel. Recover the finer ground
+// relief at output resolution without changing the lighting surface.
+float ground_z(ivec2 q, vec4 g) {
+	return 255.0 * max(g.r, texelFetch(u_ground, q, 0).b);
+}
+
+bool exposed(vec4 g) {
+	return (flags_of(g) & (GROUND | ACTOR | UNLIT)) == GROUND;
+}
+
+void surface_detail(vec2 pixel, inout vec3 colour, out float height) {
+	ivec2 extent = textureSize(u_gbuf, 0);
+	ivec2 at = clamp(ivec2(pixel), ivec2(0), extent - 1);
+	vec4 g = texelFetch(u_gbuf, at, 0);
+	height = g.r * 255.0;
+	if ((flags_of(g) & BARE) != 0 || material_of(g) == MAT_CAVE) {
+		// The joined range's collision surface is level. Its exported
+		// slope can pass both above and below that reference height.
+		vec2 range = texelFetch(u_ground, at, 0).ba;
+		if (range.y == 1.0) {
+			height = range.x * 255.0;
+			return;
+		}
+	}
+	if (!exposed(g)) {
+		// Floor relief also covers elevated walkways and floating decks.
+		if (mapped_of(g) && material_of(g) != MAT_ROOF && (flags_of(g) & ~FLOATING) == FACE_TOP) {
+			height = ground_z(at, g);
+		}
+		return;
+	}
+	// soil.h stores absolute ground height and one of three contact
+	// bands. Keep the stone foot low, with a short shadow on the turf.
+	vec2 soil = texelFetch(u_ground, at, 0).ba * 255.0;
+	height = max(height, soil.x);
+	if (env.x > 0.5) {
+		return;
+	}
+	int band = int(round(soil.y));
+	int mat = material_of(g);
+	if (band >= 247 && band <= 249) {
+		float shade = band == 248 ? 0.29 : (band == 249 ? 0.18 : 0.105);
+		colour *= 1.0 - shade * (1.0 - weather.w);
+	}
+	if (!fx_grass() || (mat != MAT_GRASS && mat != MAT_SWAMP && !sandy(mat) && band != 249)) {
+		return;
+	}
+
+	// A vertical blade runs diagonally in the game's artwork. Scatter
+	// roots in world (x-y,y) so a scroll never reseeds the grass.
+	vec2 world = pixel + env2.zw;
+	vec2 grid = vec2((world.x - world.y) / 11.0, world.y / 10.0);
+	vec2 first = floor(grid - vec2(0.5, 0.0));
+	float nearest = height;
+	for (int i = 0; i < 4; ++i) {
+		vec2 cell = first + vec2(i & 1, i >> 1);
+		float rise = (cell.y + 0.08 + 0.84 * hash12(cell + 3.1)) * 10.0 - world.y;
+		if (rise < 0.0 || rise >= 10.0) {
+			continue;
+		}
+		float offset = (grid.x - cell.x - 0.27 - 0.46 * hash12(cell + 8.6)) * 11.0;
+		vec2 root = pixel + vec2(rise - offset, rise);
+		ivec2 q = ivec2(floor(root));
+		if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, extent))) {
+			continue;
+		}
+		vec4 base = texelFetch(u_gbuf, q, 0);
+		bool bog = material_of(base) == MAT_SWAMP;
+		if (!exposed(base) || (bog ? mat != MAT_SWAMP : material_of(base) != MAT_GRASS)) {
+			continue;
+		}
+		if (bog && texelFetch(u_mask, q, 0).r > 0.1) {
+			continue;
+		}
+		int index = int(round(texelFetch(u_pixels, q, 0).r * 255.0));
+		vec3 rgb = texelFetch(u_palette, ivec2(index, 0), 0).rgb;
+		if (rgb.g < max(0.12, max(1.025 * rgb.r, 1.15 * rgb.b))) {
+			continue;
+		}
+		vec2 site = root + env2.zw;
+		float density = noise(site * 0.024);
+		float seed = hash12(cell + 12.9);
+		if (seed > (bog ? 0.37 : 0.56) + 0.52 * density) {
+			continue;
+		}
+		float size = (bog ? 11.0 : 9.4) * mix(0.46, 1.0, density) * mix(0.72, 1.24, hash12(cell + 17.0));
+		if (weather.w > 0.0) {
+			size *= 1.0 - 0.85 * snow_on_ground(site);
+		}
+		float t = rise / min(size, 10.0);
+		float z = ground_z(q, base) + rise;
+		if (t >= 1.0 || z < nearest) {
+			continue;
+		}
+		// Bend just the tips, and taper the two shorter outer blades.
+		float wind = fx_wind() ? (0.38 + 0.48 * sin(tex_size.z * 1.7 - dot(site, vec2(0.068, -0.024)))) * (1.0 + winter.x) : 0.0;
+		float x = offset - t * t * (wind + 2.0 * seed - 0.8);
+		float spread = (bog ? 3.9 : 3.3) * t * (1.9 - 0.9 * t);
+		float side = abs(abs(x) - spread);
+		float distance_to_edge = min(abs(x) + 0.46 * t, side + 0.76 * t + 0.13);
+		float alpha = 0.88 * (1.0 - smoothstep(0.46, 1.26, distance_to_edge)) * (1.0 - smoothstep(0.87, 1.0, t));
+		if (alpha <= 0.0) {
+			continue;
+		}
+		vec3 light = textureLod(u_lit, (root - view_rect.xy) / view_rect.zw, 0.0).rgb;
+		vec3 blade = light * (bog ? vec3(0.76, 0.94, 0.52) : vec3(1.0, 1.04, 0.81));
+		blade *= mix(0.43, 2.05, t) * (0.88 + 0.31 * seed);
+		blade *= side < abs(x) ? (x < 0.0 ? 0.81 : 1.13) : 1.0;
+		colour = mix(colour * mix(0.84, 1.0, smoothstep(0.0, 1.15, rise)), blade, alpha);
+		// The stream has one depth per sample. Feather it at the silhouette
+		// so a translucent tip doesn't take a whole patch of turf with it.
+		height = mix(height, z, smoothstep(0.12, 0.65, alpha));
+		nearest = z;
+	}
+}
+
+// Airborne pixels store absolute height in the HDR alpha channel.
+// Sample the nearest texel to avoid lifting grass around a glowing core.
+float with_flight(vec2 uv, float height) {
+	ivec2 extent = textureSize(u_lit, 0);
+	ivec2 at = clamp(ivec2(floor(uv * vec2(extent))), ivec2(0), extent - 1);
+	float flight = texelFetch(u_lit, at, 0).a;
+	return flight > 1.0 ? max(height, flight) : height;
+}
+
+vec3 finish_sample(vec2 uv, bool export_depth, out float height) {
+	height = 0.0;
 	vec2 px = 1.0 / vec2(textureSize(u_lit, 0));
 
 	// Tilt-shift: sharp across the middle, softer towards the top and bottom.
 	float edge   = smoothstep(0.3, 1.0, abs(uv.y - 0.5) * 2.0);
 	float radius = effects.y * effects.w / 768.0 * edge * edge;
-	vec3  col    = texture(u_lit, uv).rgb;
+	vec4  lit    = texture(u_lit, uv);
+	vec3  col    = lit.rgb;
 	if (radius > 0.3) {
 		vec3 sum = col;
 		for (int i = 0; i < 12; i++) {
@@ -160,6 +288,12 @@ vec3 finish(vec2 uv) {
 		col = depth_cues(col, guv);
 	}
 
+	if (export_depth) {
+		surface_detail(view_rect.xy + uv * view_rect.zw, col, height);
+		if (lit.a > 1.0) {
+			height = with_flight(uv, height);
+		}
+	}
 	col = tonemap(col);
 
 	// Grading: tint shadows and highlights, then saturation and contrast.
@@ -186,6 +320,11 @@ vec3 finish(vec2 uv) {
 	return clamp(col * sky.w, 0.0, 1.0);
 }
 
+vec3 finish(vec2 uv) {
+	float unused;
+	return finish_sample(parallax_uv(uv), false, unused);
+}
+
 /*
  *  3D (red/cyan glasses).  Each pixel's surface height Z is known (gbuffer.h),
  *  and in this view nearer means higher, so an eye's picture shifts each
@@ -205,6 +344,8 @@ vec2 eye_uv(vec2 uv, float e) {
 	for (int i = -reach; i <= reach; i++) {
 		float cx = floor(t.x) + float(i);
 		float z  = texelFetch(u_gbuf, ivec2(int(cx), int(t.y)), 0).r * 255.0;
+		// Spells, sparks and weather can all be active with wildlife off.
+		z = with_flight(vec2((cx + 0.5 - view_rect.x) / view_rect.z, uv.y), z);
 		float sx = cx + 0.5 + k * (z - z0);    // Where this texel lands.
 		float d  = abs(sx - t.x);
 		if (d <= 0.5 && z > best_z) {
@@ -221,8 +362,22 @@ vec2 eye_uv(vec2 uv, float e) {
 }
 
 void main() {
-	if (fx2.z <= 0.0) {
-		o_color = vec4(finish(v_uv), 1.0);
+	if (fx2.z < 0.0) {
+		// The RGB-D feed samples colour and depth at the same displaced
+		// point. The game-resolution light pass sampled texel centres.
+		vec2 pixel = view_rect.xy + parallax_uv(v_uv) * view_rect.zw;
+		pixel = swayed(u_pixels, pixel);
+		float height;
+		vec3 colour = finish_sample((pixel - view_rect.xy) / view_rect.zw, true, height);
+		float depth = clamp(128.0 + height - 4.0 * roofs.w, 0.0, 254.0) / 255.0;
+		o_color = vec4(colour, depth);
+		return;
+	}
+	// The CRT input is written without blending. Start with zero
+	// coverage so the UI blended onto it marks its own pixels.
+	float alpha = crt.x > 1.5 ? 0.0 : 1.0;
+	if (fx2.z == 0.0) {
+		o_color = vec4(finish(v_uv), alpha);
 		return;
 	}
 	// Nearer (higher) things shift right for the left eye and left for the
@@ -232,5 +387,5 @@ void main() {
 	// Dubois' red/cyan matrices (least ghosting and rivalry on paper glasses).
 	mat3 ml = mat3(0.4561, -0.0400822, -0.0152161, 0.500484, -0.0378246, -0.0205971, 0.176381, -0.0157589, -0.00546856);
 	mat3 mr = mat3(-0.0434706, 0.378476, -0.0721527, -0.0879388, 0.73364, -0.112961, -0.00155529, -0.0184503, 1.2264);
-	o_color = vec4(clamp(ml * l + mr * r, 0.0, 1.0), 1.0);
+	o_color = vec4(clamp(ml * l + mr * r, 0.0, 1.0), alpha);
 }

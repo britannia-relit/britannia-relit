@@ -116,6 +116,7 @@ void Hd_object_table::load() {
 	windows.clear();
 	solid_shades.clear();
 	daylight_frames.clear();
+	shut_frames.clear();
 	hidden.assign(num, false);
 	swarm.assign(num, false);
 	sway.assign(num, false);
@@ -438,7 +439,8 @@ void Hd_object_table::load() {
 						dragon[shape] = cmd == "dragon" ? 1 : 2;
 					}
 				}
-			} else if (cmd == "daylight_frames") {
+			} else if (cmd == "daylight_frames" || cmd == "shut_frames") {
+				auto& list = cmd == "daylight_frames" ? daylight_frames : shut_frames;
 				int         shape = -1;
 				std::string frames;
 				ok = (ls >> shape >> frames) && shape >= 0 && shape < num;
@@ -446,7 +448,7 @@ void Hd_object_table::load() {
 					std::istringstream fs(frames);
 					std::string        f;
 					while (std::getline(fs, f, ',')) {
-						daylight_frames.emplace_back(shape, std::stoi(f));
+						list.emplace_back(shape, std::stoi(f));
 					}
 				}
 			} else if (cmd == "window" || cmd == "solid_shade") {
@@ -634,11 +636,12 @@ bool Hd_object_table::is_daylight(int shape) {
 	return shape >= 0 && size_t(shape) < daylight.size() && daylight[shape];
 }
 
-bool Hd_object_table::is_shut(int shape) {
+bool Hd_object_table::is_shut(int shape, int frame) {
 	if (loaded_game != Game::get_game_type()) {
 		load();
 	}
-	return shape >= 0 && size_t(shape) < shut.size() && shut[shape];
+	return (shape >= 0 && size_t(shape) < shut.size() && shut[shape])
+		   || std::find(shut_frames.begin(), shut_frames.end(), std::make_pair(shape, frame & 31)) != shut_frames.end();
 }
 
 bool Hd_object_table::is_glass(int shape) {

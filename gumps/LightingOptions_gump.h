@@ -42,6 +42,7 @@ class LightingOptions_gump : public Modal_gump {
 	int water;      // 0 = original, 1 = new.
 	int weather;    // 0 = original, 1 = new, 2 = new with seasons (climate.h).
 	int stereo;     // 3D for red/cyan glasses: see Light_frame::set_stereo.
+	int motion;
 	int terrain;    // Relief (terrain.h): 0 off, 1 subtle, 2 normal, 3 bold.
 	// The look (Light_frame::lut): 0 none, else 1 + its index in
 	// look_names (the .cube files found, plus one from the config that
@@ -50,12 +51,15 @@ class LightingOptions_gump : public Modal_gump {
 	int                      look_strength;
 	std::vector<std::string> look_names;
 	int                      crt;    // The CRT screen (Light_frame::crt_kind): 0 off.
+	int                      crt_ui;
+	int                      crt_flat;
 	// Which effects are on (Light_frame::Effect), as being edited.
 	bool effects[Light_frame::Fx_count];
 
 	enum button_ids {
 		id_first = 0,
 		id_ok    = id_first,
+		id_help,
 		id_cancel,
 		id_effects,
 		id_first_setting,
@@ -72,6 +76,8 @@ class LightingOptions_gump : public Modal_gump {
 		id_look,
 		id_look_strength,
 		id_crt,
+		id_crt_ui,
+		id_crt_flat,
 		id_count
 	};
 
@@ -87,6 +93,7 @@ public:
 	void paint() override;
 	void close() override;
 	void cancel();
+	void help();
 	void effects_page();
 
 	void toggle_lighting(int state) {
@@ -139,6 +146,14 @@ public:
 		crt = state;
 	}
 
+	void toggle_crt_ui(int state) {
+		crt_ui = state;
+	}
+
+	void toggle_crt_flat(int state) {
+		crt_flat = state;
+	}
+
 	Gump_button* on_button(int mx, int my) override;
 };
 
@@ -146,24 +161,28 @@ public:
  *  Which of the lighting's effects are on (opened from LightingOptions_gump).
  */
 class LightingEffects_gump : public Modal_gump {
+	int& motion;
 	bool* effects;    // The caller's: changed on OK.
 	int   states[Light_frame::Fx_count];
 
 	enum button_ids {
 		id_ok = 0,
+		id_help,
 		id_cancel,
 		id_first_effect,
-		id_count = id_first_effect + Light_frame::Fx_count
+		id_motion = id_first_effect + Light_frame::Fx_count,
+		id_count
 	};
 
 	std::array<std::unique_ptr<Gump_button>, id_count> buttons;
 
 public:
-	explicit LightingEffects_gump(bool* fx);
+	explicit LightingEffects_gump(bool* fx, int& swing);
 
 	void paint() override;
 	void close() override;
 	void cancel();
+	void help();
 	void toggle(Gump_widget* button);
 
 	Gump_button* on_button(int mx, int my) override;

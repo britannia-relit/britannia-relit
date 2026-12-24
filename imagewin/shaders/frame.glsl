@@ -74,7 +74,7 @@ layout(set = 3, binding = 0, std140) uniform Frame {
 	// Blows struck: middle of who was hit (xyz), age in seconds (< 0 if it
 	// glanced off armour).
 	vec4 impacts[MAX_IMPACTS];
-	vec4 fountains[MAX_FOUNTAINS];    // Middle of the water (xyz), radius.
+	vec4 fountains[MAX_FOUNTAINS];    // Middle of the water (xyz), radius (negative for luminous water).
 	vec4 breath_info;                 // x: how many puffs of breath, y: how many dragons,
 									  // z: how many piles of gold in view, w: seconds the
 									  // clouds' drift is ahead of the time (a sleep's time-lapse).
@@ -114,7 +114,7 @@ layout(set = 3, binding = 0, std140) uniform Frame {
 	// y their height (0: none), z the length of the waves straight behind a
 	// ship sailing at w (texels), w that speed (texels per second).
 	vec4 wake_info;
-	// The CRT (crt.frag): x on, y mask kind, z curvature, w mask strength;
+	// The CRT (crt.frag): x 0 off, 1 world, 2 with UI coverage, y mask kind, z curvature, w mask strength;
 	// crt2: x scanlines, y and z the narrowest and widest beam (rows), w
 	// halation; crt3: x brightness, y softness along the line, z the
 	// mask's triad width (screen pixels), w the corners' rounding.
@@ -166,6 +166,14 @@ layout(set = 3, binding = 2, std140) uniform Scene {
 	// how long ago (seconds) + 100 x half its length, and 8 x its speed
 	// (whole texels per second) + its heading (radians, 0 - 2 pi).
 	vec4 wakes[MAX_WAKES];
+#ifdef HAS_CAVE_MIST
+	// Only the air pass reads the tail of this block. World pixels,
+	// xy at the feet and zw trailing behind along the party's path.
+	vec4 mist_info;       // x: number of moving members.
+	vec4 mist_trails[9];
+	// Projected delta to target, target Z, intensity. Then front, tail, age (s).
+	vec4 dragon_jets[MAX_DRAGONS * 2];
+#endif
 };
 
 layout(set = 3, binding = 3, std140) uniform Prints {
@@ -262,9 +270,14 @@ bool held_of(vec4 g) {
 	return (int(g.a * 255.0 + 0.5) & (64 | 15)) == (64 | MAT_PERSON);
 }
 
-// Snow lies thick on it (pines).
+// Solid, polished and roof surfaces use the pine snow bit for baked normals.
+bool mapped_of(vec4 g) {
+	int m = material_of(g);
+	return (m == MAT_SOLID || m == MAT_POLISHED || m == MAT_ROOF) && (int(g.a * 255.0 + 0.5) & 64) != 0;
+}
+
 bool laden_of(vec4 g) {
-	return material_of(g) != MAT_PERSON && (int(g.a * 255.0 + 0.5) & 64) != 0;
+	return material_of(g) != MAT_PERSON && !mapped_of(g) && (int(g.a * 255.0 + 0.5) & 64) != 0;
 }
 
 // Snow only dusts it (small things on the ground, stony ground).
@@ -628,26 +641,6 @@ float peak_snow_of(int material, int flags, vec3 albedo) {
 // mountain.)
 float field_snow_of(int material) {
 	return material == MAT_SNOW ? 1.0 : 0.0;
-}
-
-// That snow glittering: how brightly the crystals at world texel 'w'
-// (whole) flash now, here and there one, a tiny four-pointed star (its arms
-// on the texels round it, two each way: a single texel hardly showed on the
-// white, and a bloom halo only fogged it).  Mostly 0.
-float peak_glint(vec2 w, float time) {
-	float flash = 0.0;
-	for (int k = 0; k < 9; k++) {
-		int   arm  = (k + 3) / 4;    // (0 the middle, 1 or 2 texels out.)
-		int   way  = (k + 3) % 4;
-		vec2  o    = k == 0 ? vec2(0.0) : vec2(way == 0 ? 1.0 : way == 1 ? -1.0 : 0.0, way == 2 ? 1.0 : way == 3 ? -1.0 : 0.0) * float(arm);
-		vec2  cell = w - o;    // (The crystal whose arm reaches here.)
-		float h    = hash12(cell + 57.1);
-		if (h > 0.96) {
-			float tw = 0.5 + 0.5 * sin(time * (1.2 + 2.5 * hash12(cell + 3.9)) + h * 300.0);
-			flash    = max(flash, pow(tw, 8.0) * (arm == 0 ? 2.4 : arm == 1 ? 0.8 : 0.3));
-		}
-	}
-	return flash;
 }
 
 // How much of a gold thing's art is the gold itself (its palette's yellow

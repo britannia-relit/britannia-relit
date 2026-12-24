@@ -19,6 +19,7 @@ class Gump_widget;
 class TacticalOptions_gump : public Modal_gump {
 	enum button_ids {
 		id_ok = 0,
+		id_help,
 		id_cancel,
 		id_first_setting,
 		id_mode = id_first_setting,
@@ -56,6 +57,7 @@ public:
 	void paint() override;
 	void close() override;
 	void cancel();
+	void help();
 
 	Gump_button* on_button(int mx, int my) override;
 

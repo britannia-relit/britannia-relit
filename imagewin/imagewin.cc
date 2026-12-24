@@ -45,8 +45,10 @@ Boston, MA  02111-1307, USA.
 #include "mouse.h"
 #include "perf.h"
 #include "screenframe.h"
+#include "rgbd_export.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -78,6 +80,11 @@ using std::endl;
 using std::exit;
 
 bool Image_window::hd_lighting_wanted = false;
+#ifdef __linux__
+void Image_window::Rgbd_deleter::operator()(Rgbd_export* ptr) const {
+	delete ptr;
+}
+#endif
 
 #define SCALE_BIT(factor) (1 << ((factor) - 1))
 
@@ -783,6 +790,15 @@ bool Image_window::create_scale_surfaces(int w, int h, int bpp) {
 	int vsync = 1;
 	config->value("config/video/vsync", vsync, vsync);
 	SDL_SetRenderVSync(screen_renderer, vsync);
+#ifdef __linux__
+	if (const char* path = SDL_getenv("EXULT_RGBD"); path && *path && screen_renderer) {
+		rgbd.reset(new Rgbd_export);
+		if (!rgbd->open(screen_renderer, path)) {
+			SDL_Log("RGB-D output unavailable, continuing with desktop display only");
+			rgbd.reset();
+		}
+	}
+#endif
 	// (Recording on a virtual screen: there the driver copies every frame to the screen through the X
 	// socket, a tenth of a second each.  A hidden window isn't presented at all; the picture's still drawn.)
 	if (std::getenv("EXULT_HIDDEN_WINDOW") != nullptr) {
@@ -987,6 +1003,7 @@ void Image_window::free_surface() {
 	}
 	screen_texture   = nullptr;
 	screen_texture_a = nullptr;
+	classic_stale = true;
 	paletted_surface = nullptr;
 	inter_surface    = nullptr;
 	draw_surface     = nullptr;
@@ -1003,6 +1020,9 @@ void Image_window::free_surface() {
 	if (ibuf->pixel_size == 1) {
 		static_cast<Image_buffer8*>(ibuf)->set_glass_plane(nullptr);
 	}
+#ifdef __linux__
+	rgbd.reset();
+#endif
 	free_layer_textures();
 	Screen_frame::get().release();
 	delete lighting;    // Uses the renderer's GPU device.
@@ -1085,6 +1105,20 @@ void Image_window::show(int x, int y, int w, int h) {
 	x -= get_start_x();
 	y -= get_start_y();
 
+	update_frame(x, y, w, h, false);
+
+	const char* err = SDL_GetError();
+	if (err && *err) {
+		std::cerr << "A SDL error occurred: " << err << std::endl;
+	}
+}
+
+bool Image_window::update_classic(int x, int y, int w, int h, SDL_FRect& fullrect) {
+	if (classic_stale) {
+		x = y = 0;
+		w = get_full_width();
+		h = get_full_height();
+	}
 	// we can only include guard band in the buffersize if inter_surface is being used
 	// otherwise scalers will write out of bounds. A separate
 	// inter_surface has a guardband but screen_texture does not
@@ -1127,8 +1161,7 @@ void Image_window::show(int x, int y, int w, int h) {
 
 	// The region of screen_texture that was changed
 	SDL_FRect dirtyrect = {0, 0, 0, 0};
-	// The Region of the screen_texture that needs to be rendered to the screen
-	SDL_FRect fullrect = {0, 0, 0, 0};
+
 	{
 		auto perftimer_s_ltts = PerformanceTimer::GetScopedPerfTimer(__func__, " SDL_LockTextureToSurface");
 
@@ -1136,7 +1169,7 @@ void Image_window::show(int x, int y, int w, int h) {
 		if (!SDL_LockTextureToSurface(screen_texture, nullptr, &display_surface)) {
 			const char* err = SDL_GetError();
 			std::cerr << "SDL_LockTextureToSurface failed: " << (err ? err : "") << std::endl;
-			SDL_ClearError();
+			return false;
 		}
 	}
 
@@ -1231,7 +1264,7 @@ void Image_window::show(int x, int y, int w, int h) {
 		else if (fill_scaler == SDLScaler && inter_surface != display_surface) {
 			auto perfcounter_sfs = PerformanceTimer::GetScopedPerfTimer(__func__, " sdl fill scaler");
 			// display_surface is always as big as or bigger than inter_surface so we copy the entire inter_surface to
-			// display_surface So the scaling can be done when rendering the texture in UpdateRect
+			// display_surface So the scaling can be done when rendering the classic image
 
 			if (inter_surface == draw_surface) {
 				x = guard_band;
@@ -1276,20 +1309,18 @@ void Image_window::show(int x, int y, int w, int h) {
 	dirtyrect.w = w;
 	dirtyrect.h = h;
 
-	// Phase 3 call UpdateRect to render screen_texture
-
 	// reset inter_surface back to nullptr if it was set to the temporary display_surface that is about to be destroyed
 	if (inter_surface == display_surface) {
 		inter_surface = nullptr;
 	}
 	// Unlocking the texture destroys display_surface
 	SDL_UnlockTexture(screen_texture);
-	UpdateRect(&dirtyrect, &fullrect, false);
-
-	const char* err = SDL_GetError();
-	if (err && *err) {
-		std::cerr << "A SDL error occurred: " << err << std::endl;
+	if (!SDL_SetRenderTarget(screen_renderer, screen_texture_a)
+		|| !SDL_RenderTexture(screen_renderer, screen_texture, &dirtyrect, &dirtyrect)) {
+		return false;
 	}
+	classic_stale = false;
+	return true;
 }
 
 /*
@@ -1491,7 +1522,7 @@ bool Image_window::screenshot(SDL_IOStream* dst, bool paletted) {
 	if (paletted && paletted_surface) {
 		return SaveIMG_RW(draw_surface, dst, true, guard_band);
 	} else if (screen_renderer) {
-		UpdateRect(nullptr, nullptr, true);
+		update_frame(0, 0, get_full_width(), get_full_height(), true);
 		SDL_Surface* surf = SDL_RenderReadPixels(screen_renderer, nullptr);
 		if (Screen_frame::get().active()) {
 			SDL_SetRenderTarget(screen_renderer, nullptr);
@@ -1519,6 +1550,20 @@ void Image_window::set_title(const char* title) {
 }
 
 void Image_window::screen_to_game(int sx, int sy, bool fast, int& gx, int& gy) {
+	// Match crt.frag's output-to-source sampling for physical pointer
+	// events. The cursor itself is composited on that same source canvas.
+	if (crt_input_curve != 0 && !scene_mode && !fast && display_width > 0 && display_height > 0) {
+		const float x = (sx + 0.5f) / display_width - 0.5f;
+		const float y = (sy + 0.5f) / display_height - 0.5f;
+		sx += int(std::lround(display_width * x * crt_input_curve * y * y * 1.6f));
+		sy += int(std::lround(display_height * y * crt_input_curve * x * x * 2.4f));
+		sx = std::clamp(sx, 0, display_width - 1);
+		sy = std::clamp(sy, 0, display_height - 1);
+	}
+	canvas_to_game(sx, sy, fast, gx, gy);
+}
+
+void Image_window::canvas_to_game(int sx, int sy, bool fast, int& gx, int& gy) {
 	// While a full-screen scene layer owns the display, map through it so mouse
 	// hit-testing lines up with widgets drawn in the (scaled) scene.
 	if (scene_mode && active_scene_layer >= 0) {
@@ -2422,54 +2467,67 @@ void Image_window::composite_layers() {
 	}
 }
 
-void Image_window::UpdateRect(SDL_FRect* dirtyRect, SDL_FRect* fullRect, bool for_screenshot) {
+void Image_window::update_frame(int x, int y, int w, int h, bool for_screenshot) {
 	auto perfcounter = PerformanceTimer::GetScopedPerfTimer(__func__);
 
+	bool layers_drawn  = false;
+	bool encoded_depth = false;
+	bool* depth_output = nullptr;
+	SDL_Texture* output = Screen_frame::get().target();
+#ifdef __linux__
+	if (rgbd && !for_screenshot) {
+		output = rgbd->world();
+		depth_output = &encoded_depth;
+	}
+#endif
 	{
-		static SDL_FRect last_fullrect = {};
-		if (!for_screenshot) {
-			auto perfcounter_rt = PerformanceTimer::GetScopedPerfTimer(__func__, " Rendering Textures");
-			if (!SDL_SetRenderTarget(screen_renderer, screen_texture_a)) {
-				const char* err = SDL_GetError();
-				std::cerr << "SDL_SetRenderTarget(screen_renderer, screen_texture_a) failed: " << (err ? err : "") << std::endl;
-				SDL_ClearError();
-			}
-
-			if (!SDL_RenderTexture(screen_renderer, screen_texture, dirtyRect, dirtyRect)) {
-				const char* err = SDL_GetError();
-				std::cerr << "SDL_RenderTexture(screen_renderer, screen_texture, srcRect, srcRect) failed: " << (err ? err : "")
-						  << std::endl;
-				SDL_ClearError();
-			}
-		} else {
-			fullRect = &last_fullrect;
-		}
-
 		const bool lit = prepare_lit();
 		// (Framed full screen: the picture's drawn apart, then set on its backdrop.)
-		if (!SDL_SetRenderTarget(screen_renderer, Screen_frame::get().target())) {
+		if (!SDL_SetRenderTarget(screen_renderer, output)) {
 			const char* err = SDL_GetError();
-			std::cerr << "SDL_SetRenderTarget(screen_renderer, screen_texture_a) failed: " << (err ? err : "") << std::endl;
+			std::cerr << "Setting display target failed: " << (err ? err : "") << std::endl;
 			SDL_ClearError();
 		}
 		SDL_RenderClear(screen_renderer);
-		const bool drawn_lit = lit && draw_lit();
-		if (drawn_lit && get_paint_margin()) {
-			cover_borders();
-		}
-		if (!drawn_lit && !SDL_RenderTexture(screen_renderer, screen_texture_a, fullRect, nullptr)) {
-			const char* err = SDL_GetError();
-			std::cerr << "SDL_RenderTexture(screen_renderer, screen_texture_a, srcRect, nullptr) failed: " << (err ? err : "")
-					  << std::endl;
-			SDL_ClearError();
-		}
-		if (!for_screenshot) {
-			last_fullrect = *fullRect;
+		const bool drawn_lit = lit && draw_lit(depth_output, layers_drawn);
+		if (drawn_lit) {
+			// Lit presentation reads the indexed surface directly. If we
+			// switch back, rebuild the whole classic backing texture once.
+			classic_stale = true;
+			if (!layers_drawn && get_paint_margin()) {
+				cover_borders();
+			}
+		} else {
+			layers_drawn = false;
+			SDL_FRect fullrect{};
+			const bool scaled = update_classic(x, y, w, h, fullrect);
+			if (!SDL_SetRenderTarget(screen_renderer, output) || !scaled
+				|| !SDL_RenderTexture(screen_renderer, screen_texture_a, &fullrect, nullptr)) {
+				classic_stale = true;
+				std::cerr << "Classic frame failed: " << SDL_GetError() << std::endl;
+				SDL_ClearError();
+			}
 		}
 	}
 
 	// Draw overlay layers on top of the main image, before presenting.
-	composite_layers();
+#ifdef __linux__
+	if (depth_output) {
+		rgbd->begin_overlay(screen_renderer);
+	}
+#endif
+	if (!layers_drawn) {
+		composite_layers();
+	}
+	if (!for_screenshot) {
+		const auto& frame = Light_frame::get();
+		crt_input_curve = layers_drawn && !frame.crt_flat ? frame.crt.curvature : 0.0f;
+	}
+#ifdef __linux__
+	if (depth_output) {
+		rgbd->mirror(screen_renderer, Screen_frame::get().target());
+	}
+#endif
 	if (!for_screenshot && present_hook) {
 		present_hook(screen_renderer, guard_band - light_margin);
 	}
@@ -2481,6 +2539,12 @@ void Image_window::UpdateRect(SDL_FRect* dirtyRect, SDL_FRect* fullRect, bool fo
 			std::cerr << "SDL_RenderPresent failed: " << (err ? err : "") << std::endl;
 			SDL_ClearError();
 		}
+#ifdef __linux__
+		else if (depth_output) {
+			const auto& frame = Light_frame::get();
+			rgbd->submit(encoded_depth, int(frame.world_x), int(frame.world_y), frame.view_fraction_x, frame.view_fraction_y);
+		}
+#endif
 	}
 }
 
@@ -2500,15 +2564,21 @@ bool Image_window::prepare_lit() {
 		return false;
 	}
 	const size_t    plane = gbuffer_store.size() / 2;
-	const SDL_FRect view
-			= {float(guard_band), float(guard_band), float(draw_surface->w - 2 * guard_band),
-			   float(draw_surface->h - 2 * guard_band)};
+	// Consume one offset on the regular presentation. Several quakes in
+	// the same tick share the frame, leaving the world buffers untouched.
+	const SDL_FRect view = {float(guard_band - quake_x), float(guard_band - quake_y),
+							float(draw_surface->w - 2 * guard_band), float(draw_surface->h - 2 * guard_band)};
+	quake_x = quake_y = 0;
 	// (The origin isn't taken from ibuf, which points at a layer while one
 	// is being painted.)
+	bool export_depth = false;
+#ifdef __linux__
+	export_depth = bool(rgbd);
+#endif
 	return lighting->prepare(
 			draw_surface, gbuffer_store.data(), gbuffer_store.data() + plane, ceiling_store.data(), fx_store.data(),
 			glass_store.data(), tree_tracking && !tree_store.empty() ? tree_store.data() : nullptr, albedo, live, frame,
-			int(gbuffer_origin % draw_surface->pitch), int(gbuffer_origin / draw_surface->pitch), view);
+			int(gbuffer_origin % draw_surface->pitch), int(gbuffer_origin / draw_surface->pitch), view, export_depth);
 }
 
 /*
@@ -2558,7 +2628,7 @@ void Image_window::cover_borders() {
 	SDL_SetRenderDrawColor(screen_renderer, r, g, b, a);
 }
 
-bool Image_window::draw_lit() {
+bool Image_window::draw_lit(bool* encoded_depth, bool& layers_drawn) {
 	// Where the game's picture is in the window (as cover_borders has it).
 	const int fw = get_full_width();
 	const int fh = get_full_height();
@@ -2571,7 +2641,13 @@ bool Image_window::draw_lit() {
 	} else {
 		lighting->set_game_area(0, 0, 1, 1);
 	}
-	return lighting->draw(nullptr);
+	return lighting->draw(nullptr, encoded_depth, [&]() {
+		if (get_paint_margin()) {
+			cover_borders();
+		}
+		composite_layers();
+		layers_drawn = true;
+	});
 }
 
 int Image_window::VideoModeOK(int width, int height, bool fullscreen, int bpp) {

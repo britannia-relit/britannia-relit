@@ -75,9 +75,7 @@ else
 mapedit_DATA =
 endif
 
-EXTRA_DIST=	\
-	exult_studio.glade \
-	logo.xpm
+EXTRA_DIST = exult_studio.glade
 
 CLEANFILES = *~
 

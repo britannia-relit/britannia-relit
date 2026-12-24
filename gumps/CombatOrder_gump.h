@@ -16,7 +16,7 @@
 
 class Actor;
 class Font;
-class Gump_button;
+class Basic_button;
 
 /*
  *  Orders for the selected party member. The gump is persistent (the world
@@ -38,19 +38,26 @@ class CombatOrder_gump : public Gump {
 		id_count
 	};
 
-	std::array<std::unique_ptr<Gump_button>, id_count> buttons;
-	std::shared_ptr<Font>                              font;
-	TileRect                                           back;    // Background, local coordinates.
-	Actor*                                             actor = nullptr;
-	std::string                                        title;
-	std::string                                        status;
+	std::array<std::unique_ptr<Basic_button>, id_count> buttons;
+	std::shared_ptr<Font>                               font;
+	TileRect                                            back;    // Background, local coordinates.
+	Actor*                                              actor = nullptr;
+	std::string                                         title;
+	std::string                                         status;
 
+	constexpr static int                             portrait_size = 32;
+	std::array<uint8, portrait_size * portrait_size> portrait{};
+	int                                              hp = 0, maximum = 0, gauge = -1;
+	bool                                             slow_motion = false;
+
+	void make_portrait();
 	void refresh_text();
 
 public:
 	CombatOrder_gump();
 	~CombatOrder_gump() override;
 
+	static float display_scale();
 	void set_actor(Actor* who);
 
 	Actor* get_actor() const {

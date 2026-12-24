@@ -1522,6 +1522,9 @@ void Usecode_internal::create_script(
 	auto* code = new Usecode_value();
 	code->steal_array(codeval);    // codeval is undefined after this.
 	auto* script = new Usecode_script(obj, code);
+	if (!call_stack.empty() && call_stack.front()) {
+		script->set_sound_origin(call_stack.front()->function->id);
+	}
 	script->start(delay);
 }
 

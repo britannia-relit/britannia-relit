@@ -29,6 +29,7 @@
 #include "Zombie.h"
 #include "actors.h"
 #include "cheat.h"
+#include "cyclops-swing.h"
 #include "dir.h"
 #include "effects.h"
 #include "frameseq.h"
@@ -291,9 +292,21 @@ int Path_walking_actor_action::handle_event(Actor* actor) {
 	if (done) {    // In case we're deleted.
 		reached_end = true;
 	}
-	const Tile_coord cur        = actor->get_tile();
-	const int        newdir     = static_cast<int>(Get_direction4(cur.ty - tile.ty, tile.tx - cur.tx));
-	Frames_sequence* frames     = actor->get_frames(newdir);
+	const Tile_coord cur    = actor->get_tile();
+	const int        newdir = static_cast<int>(Get_direction4(cur.ty - tile.ty, tile.tx - cur.tx));
+	int              facing = newdir;
+	// A straight sloping path alternates diagonal and axial tiles. Either
+	// component is a valid four-way sprite for the diagonal, so keep the
+	// previous facing when it still agrees with the direction of travel.
+	// Followers still use the actual step direction below.
+	if (cur.tx != tile.tx && cur.ty != tile.ty && actor == Game_window::get_instance()->get_main_actor()
+		&& Game_window::get_instance()->is_smooth_walk()) {
+		const int vertical = Tile_coord::delta(cur.ty, tile.ty) > 0 ? south : north;
+		if (actor->get_dir_facing() == vertical) {
+			facing = vertical;
+		}
+	}
+	Frames_sequence* frames     = actor->get_frames(facing);
 	int&             step_index = actor->get_step_index();
 	if (!step_index) {    // First time?  Init.
 		step_index = frames->find_unrotated(actor->get_framenum());
@@ -423,8 +436,10 @@ bool Path_walking_actor_action::open_door(Actor* actor, Game_object* door) {
 void Path_walking_actor_action::stop(Actor* actor) {
 	// Don't set slimes.
 	if (!actor->get_info().has_strange_movement() && actor->can_act()) {
-		// ++++For now, just use original dir.
-		Frames_sequence* frames = actor->get_frames(original_dir);
+		// Releasing the mouse on a diagonal should not turn the Avatar.
+		Game_window* gw = Game_window::get_instance();
+		const int facing = actor == gw->get_main_actor() && gw->is_smooth_walk() ? actor->get_dir_facing() : original_dir;
+		Frames_sequence* frames = actor->get_frames(facing);
 		actor->change_frame(frames->get_resting());
 	}
 }
@@ -487,6 +502,13 @@ Actor_action* Path_walking_actor_action::walk_to_tile(
 		if (!path->NewPath(src, dest, &cost)) {
 			return nullptr;
 		}
+		// A catch-up path can finish several tiles short of its goal.
+		// Advertise the actual stopping tile to other companions.
+		if (dist > 0 && npc->get_party_id() >= 0) {
+			if (auto* route = dynamic_cast<Astar*>(path)) {
+				route->use_path_endpoint();
+			}
+		}
 	}
 	// Reset direction (but not index).
 	original_dir = static_cast<int>(Get_direction4(src.ty - dest.ty, dest.tx - src.tx));
@@ -518,13 +540,13 @@ bool Path_walking_actor_action::following_smart_path() const {
  */
 
 Approach_actor_action::Approach_actor_action(
-		PathFinder*  p,          // Path to follow.
-		Game_object* d,          // Destination object.
-		int          gdist,      // Stop when this close to dest.
-		bool         for_proj    // Check for projectile path.
+		PathFinder*  p,                    // Path to follow.
+		Game_object* d,                    // Destination object.
+		int          gdist,                // Stop when this close to dest.
+		bool         require_clear_path    // Require a clear line of attack.
 		)
 		: Path_walking_actor_action(p, 0),    // (Stop if blocked.)
-		  dest_obj(weak_from_obj(d)), goal_dist(gdist), orig_dest_pos(d->get_tile()), cur_step(0), for_projectile(for_proj) {
+		  dest_obj(weak_from_obj(d)), goal_dist(gdist), orig_dest_pos(d->get_tile()), cur_step(0), check_path(require_clear_path) {
 	// Get length of path.
 	const int nsteps = path->get_num_steps();
 	// cout << "Approach nsteps is " << nsteps << "." << endl;
@@ -571,7 +593,8 @@ int Approach_actor_action::handle_event(Actor* actor) {
 		return 0;
 	}
 	// Close enough?
-	if (goal_dist >= 0 && actor->distance(dest_ptr.get()) <= goal_dist) {
+	if (goal_dist >= 0 && actor->distance(dest_ptr.get()) <= goal_dist
+		&& (!check_path || Fast_pathfinder_client::is_straight_path(actor, dest_ptr.get()))) {
 		return 0;
 	}
 	if (++cur_step == check_step) {    // Time to check.
@@ -580,9 +603,6 @@ int Approach_actor_action::handle_event(Actor* actor) {
 #endif
 		if (dest_ptr->distance(orig_dest_pos) > 2) {
 			return 0;    // Moved too much, so stop.
-		}
-		if (for_projectile && Fast_pathfinder_client::is_straight_path(actor, dest_ptr.get())) {
-			return 0;    // Can fire projectile.
 		}
 		// Figure next check.
 		const int nsteps = path->get_num_steps();
@@ -813,6 +833,14 @@ int Frames_actor_action::handle_event(Actor* actor) {
 		}
 	}
 	return speed;
+}
+
+int Frames_actor_action::swing_pose(int frame, long remaining, bool cyclops) const {
+	if (!use_actor) {
+		return -1;
+	}
+	return cyclops ? relit::swing::pose_index(frames, index, frame, speed, remaining)
+				   : relit::swing::attack_index(frames, index, frame, speed, remaining);
 }
 
 /**
@@ -1055,6 +1083,9 @@ int Play_sfx_actor_action::handle_event(Actor* actor) {
 
 	Game_object_shared obj = object.lock();
 	if (obj) {
+		// A group keeps ticking all members until its animation finishes.
+		// Play once per action. The mixer handles any requested repeats.
+		object.reset();
 		Audio* audio = Audio::get_ptr();
 		audio->play_sound_effect(sound_id, obj.get(), volume, repeat);
 	}

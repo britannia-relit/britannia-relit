@@ -58,7 +58,7 @@ Gump::Gump(
 			if (Game_window::get_instance() == gwin && gwin->get_win()) {
 				int cgx;
 				int cgy;
-				gwin->get_win()->screen_to_game(container->getGumpX(), container->getGumpY(), false, cgx, cgy);
+				gwin->get_win()->canvas_to_game(container->getGumpX(), container->getGumpY(), false, cgx, cgy);
 				Shape_frame* s = get_shape();
 				if (s) {
 					x = cgx - s->get_width() / 2 + s->get_xleft();

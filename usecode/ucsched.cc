@@ -24,6 +24,10 @@
 
 #include "Audio.h"
 #include "actors.h"
+#include "combat.h"
+#include "schedule.h"
+#include "spellbook.h"
+#include "weaponinf.h"
 #include "barge.h"
 #include "databuf.h"
 #include "effects.h"
@@ -147,12 +151,52 @@ void Usecode_script::start(
 	gwin->get_tqueue()->add(d + Game::get_ticks(), this, gwin->get_usecode());
 }
 
+// Only scripts queued by the automatic spell itself participate in
+// combat recovery. Manual casting and other scripted attacks are unchanged.
+void Usecode_script::bind_cast(int function, Game_object* target, bool projectile) {
+	if (sound_origin == function) {
+		combat_cast = true;
+		pending_release = projectile;
+		spell_target = weak_from_obj(target);
+	}
+}
+
+bool Usecode_script::casting(const Actor* actor) {
+	for (auto* script = find(actor); script; script = find(actor, script)) {
+		if (script->combat_cast && script->i < script->cnt) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void Usecode_script::interrupt_cast(Actor* actor, const char* cause) {
+	if (pending_release) {
+		pending_release = false;
+		Combat_schedule::spell_interrupted(actor, cause, true);
+	}
+}
+
+void Usecode_script::cancel_cast(Actor* actor) {
+	for (auto* script = find(actor); script; script = find(actor, script)) {
+		if (script->pending_release) {
+			script->interrupt_cast(actor, "caster disabled");
+			script->i = script->cnt;
+		}
+	}
+}
+
 /*
  *  Set this script to halt.
  */
 
 void Usecode_script::halt() {
 	if (!no_halt) {
+		if (pending_release) {
+			if (auto caster = obj.lock()) {
+				interrupt_cast(caster->as_actor(), "casting interrupted");
+			}
+		}
 		i = cnt;
 	}
 }
@@ -624,8 +668,31 @@ int Usecode_script::exec(
 			break;
 		}
 		case sfx: {    // Play sound effect!
-			const Usecode_value& val    = code->get_elem(++i);
-			const int            sfx_id = val.get_int_value();
+			const Usecode_value& val = code->get_elem(++i);
+			// A script can target a different object from the one that queued it.
+			// Older saved scripts only retain the target shape.
+			const int origin = sound_origin >= 0 ? sound_origin : optr->get_shapenum();
+			const int slot   = val.get_int_value();
+			// Keep the original hammer slot in saved patrol scripts, even if the pack changes.
+			Actor*    npc = optr->as_actor();
+			const int sfx_id
+					= sound_origin < 0 && npc && npc->get_schedule_type() == Schedule::patrol && slot == Audio::game_sfx(45)
+							  ? Audio::action_sfx("patrol-hammer-strike", slot)
+							  : Audio::action_sfx("script", origin, slot);
+			// The blast is scripted several actor frames before the bolt.
+			// Follow this cast to release, even at a different game speed.
+			if (npc && slot == Audio::game_sfx(65)) {
+				const int shape = Spellbook_object::damage_spell_shape(sound_origin);
+				if (shape >= 0) {
+					const auto& info = ShapeID::get_info(shape);
+					const auto* winf = info.get_weapon_info();
+					// Swordstrike already plays this sound at the explosion.
+					if (!winf || !winf->explodes() || info.get_explosion_sfx() != sfx_id) {
+						release_sfx = Audio::combat_sfx("spell-launch/" + std::to_string(shape), sfx_id);
+					}
+					break;
+				}
+			}
 			// Skip if this exact SFX is already playing
 			if (!Audio::get_ptr()->is_sfx_playing(sfx_id)) {
 				Audio::get_ptr()->play_sound_effect(sfx_id, optr.get());
@@ -662,10 +729,35 @@ int Usecode_script::exec(
 			break;
 		}
 		case attack: {    // Finish 'set_to_attack()'.
-			Actor* act = optr->as_actor();
-			if (act) {
-				act->usecode_attack();
+			Actor* act      = optr->as_actor();
+			bool   launched = false;
+			if (act && pending_release) {
+				const auto target = spell_target.lock();
+				Game_object* selected = nullptr;
+				Tile_coord tile;
+				act->get_attack_target(selected, tile);
+				auto* victim = target ? target->as_actor() : nullptr;
+				if (!act->can_act()) {
+					interrupt_cast(act, "caster disabled");
+				} else if (!target || target.get() != selected || target->get_map() != act->get_map()
+						   || (victim && (victim->is_dead() || victim->is_knocked_out()))
+						   || (target->get_flag(Obj_flags::invisible) && !act->can_see_invisible())) {
+					interrupt_cast(act, "target lost");
+				} else {
+					// Once launched, misses and resistance are normal outcomes.
+					pending_release = false;
+					launched = act->usecode_attack();
+					if (!launched) {
+						Combat_schedule::spell_interrupted(act, "shot blocked or out of range", true);
+					}
+				}
+			} else if (act && !combat_cast) {
+				launched = act->usecode_attack();
 			}
+			if (launched && release_sfx >= 0) {
+				Audio::get_ptr()->play_sound_effect(release_sfx, optr.get());
+			}
+			release_sfx = -1;
 			break;
 		}
 		case resurrect: {

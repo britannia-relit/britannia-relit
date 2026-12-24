@@ -10,6 +10,7 @@
 #endif
 
 #include "TacticalOptions_gump.h"
+#include "relithelp.h"
 
 #include "Configuration.h"
 #include "Gump_ToggleButton.h"
@@ -38,7 +39,7 @@ namespace {
 	const char* hover_label = "Health and hit chance under the mouse:";
 	const char* gauge_label = "Action gauge on the portraits:";
 	const char* numbers_label = "Damage as rising numbers:";
-	const char* hit_stop_label = "Heavy blows stop time a moment:";
+	const char* hit_stop_label = "Brief pause on heavy melee hits:";
 	const char* stagger_label = "Heavy blows knock back:";
 
 	constexpr int small_size = 44;
@@ -51,6 +52,8 @@ using Options_toggle = CallbackToggleTextButton<TacticalOptions_gump>;
 TacticalOptions_gump::TacticalOptions_gump() : Modal_gump(nullptr, -1) {
 	SetProceduralBackground(TileRect(0, 0, 100, yForRow(16)), -1);
 	buttons[id_ok] = std::make_unique<Options_button>(this, &TacticalOptions_gump::close, Strings::OK(), 25, yForRow(15), 50);
+	buttons[id_help] = std::make_unique<Options_button>(
+			this, &TacticalOptions_gump::help, "Help", 50, yForRow(15), 40);
 	buttons[id_cancel]
 			= std::make_unique<Options_button>(this, &TacticalOptions_gump::cancel, Strings::CANCEL(), 75, yForRow(15), 50);
 	load_settings();
@@ -60,6 +63,10 @@ TacticalOptions_gump::TacticalOptions_gump() : Modal_gump(nullptr, -1) {
 void TacticalOptions_gump::close() {
 	save_settings();
 	done = true;
+}
+
+void TacticalOptions_gump::help() {
+	Relit_help::open("combat");
 }
 
 void TacticalOptions_gump::cancel() {
@@ -152,7 +159,7 @@ void TacticalOptions_gump::build_buttons() {
 			yForRow(++row), small_size);
 
 	ResizeWidthToFitWidgets(tcb::span(buttons.data() + id_first_setting, id_count - id_first_setting));
-	HorizontalArrangeWidgets(tcb::span(buttons.data() + id_ok, 2));
+	HorizontalArrangeWidgets(tcb::span(buttons.data() + id_ok, 3));
 	RightAlignWidgets(tcb::span(buttons.data() + id_first_setting, id_count - id_first_setting));
 }
 

@@ -106,6 +106,9 @@
 # shut <shape> ...      Of those, the shut ones (closed shutters): only 30%
 #                       of the daylight gets in through them.
 #
+# shut_frames <shape> <frames>
+#                       Only these frames count as closed shutters.
+#
 # daylight_frames <shape> <frames>
 #                       Only these frames let daylight in (walls whose
 #                       open frames are lattices or rails).
@@ -153,8 +156,9 @@
 #                       the mouth smoulders (an ember light, embers and a
 #                       thin dark smoke drifting from it, flames licking
 #                       out when it's roused to attack) and the tips of the
-#                       scales glimmer in the light.  Asleep (lying down,
-#                       eyes shut) it only smoulders.
+#                       scales glimmer in the light. Breath attacks send
+#                       a jet of flame from the jaws to the target.
+#                       Asleep (lying down, eyes shut) it only smoulders.
 # drake <shape> ...     The green dragons: the same fire within, but their
 #                       eyes burn crimson and the red of their bellies
 #                       glows.
@@ -239,7 +243,7 @@ sprite   11  0
 sprite   22  0
 # The lightning bolt lights up everything.
 sprite   17  8  #c8d8ff  0
-# A dragon's breath (shape 857, flung as a projectile): a ball of fire.
+# Breath projectile (857). Red dragons draw their own flame jet instead.
 sprite   857 7  #ff8a30  1.2
 
 # Spells: rings, sparkles, starbursts, vortices.
@@ -1087,12 +1091,12 @@ drake    978
 sunlit   438 732
 # Daylight into rooms: windows, glass walls.
 daylight 438 732 833 841
-# Shutters open and close by frame here (0-3 closed, 4-7 swung open beside
-# the window): closed, they let a little daylight through; open, the
-# window behind them lets it all in.
-daylight_frames  290  0,1,2,3
-daylight_frames  291  0,1,2,3
-shut     290 291
+# Some SI windows have shutters alone. Both states admit daylight.
+# Closed leaves transmit 30%, open leaves transmit full daylight.
+daylight_frames  290  0,1,2,3,4,5,6,7
+daylight_frames  291  0,1,2,3,4,5,6,7
+shut_frames      290  0,1,2,3
+shut_frames      291  0,1,2,3
 # Open log walls (lattices) and rails: as open as a window.
 daylight_frames  254  0,1
 daylight_frames  350  1,2

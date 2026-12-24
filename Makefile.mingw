@@ -598,7 +598,8 @@ exult_shp$(EXEEXT): tools/aseprite_plugin/exult_shp.o $(FILE_OBJS) shapes/vgafil
 	$(CXX) $(LDFLAGS) -o $@ $+ -lpng -mwindows
 
 # Britannia Relit's own data (as in data/Makefile.am).
-RELIT_DATA:=data/relitsfx.flx data/hd_lights.txt data/respawn.txt data/LiberationSans-Regular.ttf data/LiberationSans-Bold.ttf \
+RELIT_DATA:=data/midisfx.flx data/relitsfx.flx data/relitsfxsi.flx data/bgactions.flx data/siactions.flx data/hd_lights.txt data/respawn.txt data/townsfolk.txt \
+	data/LiberationSans-Regular.ttf data/LiberationSans-Bold.ttf \
 	data/LiberationSerif-Regular.ttf data/Liberation-LICENSE.txt
 
 install: $(EXEC)

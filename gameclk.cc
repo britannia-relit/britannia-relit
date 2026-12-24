@@ -86,7 +86,7 @@ static inline int get_final_palette(int pal, bool cloudy, bool foggy, int light,
  */
 
 void Game_clock::set_time_palette(bool force) {
-	const Game_window* gwin       = Game_window::get_instance();
+	Game_window*       gwin       = Game_window::get_instance();
 	const Actor*       main_actor = gwin->get_main_actor();
 
 	// This is the information we will need to determine what palette/transition
@@ -122,9 +122,15 @@ void Game_clock::set_time_palette(bool force) {
 
 	auto apply_palette = [gwin](int palette) {
 		auto* pal = gwin->get_pal();
-		pal->set(palette);
-		if (!pal->is_faded_out()) {
+		// Restore even when the previous image used an intermediate
+		// palette. The main loop presents the completed frame once.
+		if (!pal->is_faded_out() && pal->get_palette_index() == palette) {
 			pal->apply(false);
+		} else {
+			pal->set(palette, -1, false);
+		}
+		if (!pal->is_faded_out()) {
+			gwin->set_painted();
 		}
 	};
 	if (invis_change || infra_change || gwin->get_pal()->is_faded_out()) {

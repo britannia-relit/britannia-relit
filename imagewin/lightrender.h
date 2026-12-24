@@ -22,7 +22,10 @@
 #define INCL_LIGHTRENDER 1
 
 #include "common_types.h"
+#include "rooflighting.h"
+#include "relief/effect-depth.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <array>
@@ -34,6 +37,7 @@ struct SDL_Texture;
 struct SDL_Surface;
 struct SDL_FRect;
 struct SDL_GPUDevice;
+struct SDL_GPUFence;
 struct SDL_GPUTexture;
 struct SDL_GPUSampler;
 struct SDL_GPUShader;
@@ -75,7 +79,9 @@ struct Magic_motes {
 	float x, y, z, spread;
 	float r, g, b;
 	// Sent as motes[2*i+1].w in frame.glsl. Gates can face either way.
-	enum Style { Item, Gate_x, Gate_y, Enchantment, Spell, Reagent, Sleep };
+	// Unicorn: the source is the horn tip, r/g point back to its base
+	// in screen texels and b offsets the sparkle phase for each animal.
+	enum Style { Item, Gate_x, Gate_y, Enchantment, Spell, Reagent, Sleep, Unicorn };
 	Style style = Item;
 };
 
@@ -131,6 +137,12 @@ struct Walker {
 	Ground ground;
 	float  length = 0;    // (Ships: half their length + 1000 x which way they face, 0 N 1 E 2 S 3 W.  Splashes: how long ago, seconds.)
 	float  height = 0;    // How tall they're drawn (world units): for their shadows.
+};
+
+// A moving party member's feet and the trailing end of the disturbance
+// in low dungeon mist, both in absolute world pixels.
+struct Mist_trail {
+	float x, y, tail_x, tail_y;
 };
 
 /*
@@ -200,7 +212,8 @@ struct Opening {
 
 /*
  *  A will-o'-the-wisp: where it floats (world units) and how much of it
- *  shows (fading in and out), 0-1.
+ *  shows (fading in and out), 0-1. A negative value supplies the radius
+ *  of an animated blue wisp with a painted core.
  */
 struct Wisp {
 	float x, y, z, alpha;
@@ -233,6 +246,10 @@ struct Dragon_fire {
 	bool  asleep;
 	float seed;
 	float phase;
+	// Projected mouth-to-target vector, target height, advancing and
+	// receding ends along the vector, brightness and age in game seconds.
+	float jet_dx = 0, jet_dy = 0, jet_z = 0;
+	float front = 0, tail = 0, intensity = 0, age = 0;
 };
 
 /*
@@ -265,6 +282,8 @@ struct Light_frame {
 	// patterns (waves, fog, wet patches) stay put as the view scrolls.
 	float world_x = 0;
 	float world_y = 0;
+	// Fraction of camera movement left over after drawing on the pixel grid.
+	float view_fraction_x = 0, view_fraction_y = 0;
 	// A small world-aligned flow map around the view: RG signed current,
 	// B river coverage, A speed / 12. One texel covers two game tiles.
 	static constexpr int river_map_size = 96;
@@ -285,6 +304,7 @@ struct Light_frame {
 	static constexpr int roof_map_bytes = 4;
 	int                  off_view_solids = 1;    // (Dev switch "offview": 0 off, 2 all solid, 3 leaves solid.)
 	std::vector<unsigned char> roof_map;
+	Roof_lighting              roof_lighting;    // Visible slopes, separate from the tile map.
 	// A tile at a time as the roof map: the lifts where what's solid is only
 	// leaves (trees, bushes), so shadows cast from off the screen come
 	// through their gaps, as on it.  (Else a tree just off the screen threw
@@ -305,6 +325,7 @@ struct Light_frame {
 	bool                       terrain_raised = false;    // The land drawn raised too (terrain.h, stage 2).
 	// Relief (terrain.h): 0 off, 1 subtle, 2 normal, 3 bold.
 	int terrain_level = 2;
+	int swing_motion = 1;    // Creature motion: 0 off, 1 subtle, 2 cinematic.
 	// Footprints in the snow, in the world: how deep the snow's pressed at
 	// each world pixel, wrapped (x and y modulo print_map_size), round the
 	// view.  (Empty: none.)
@@ -338,6 +359,8 @@ struct Light_frame {
 	bool  ground_held = false;    // Set by hand (testing): wetness and snow stay as they are.
 	// Wetness and snow from the game's own weather effects (eggs, scripts,
 	// the test window), building up and going in real seconds.
+	float fx_rain       = 0;
+	float fx_snow       = 0;
 	float fx_wetness    = 0;
 	float fx_snow_cover = 0;
 	// The wind: 0 a breeze, 1 a gale (and with snow falling, a blizzard);
@@ -411,6 +434,8 @@ struct Light_frame {
 	// (Dev: screen passes left out, for timing: 1 water, 2 air, 4 post.)
 	int                             skip_passes = 0;
 	int                             crt_kind = 0;
+	bool                            crt_ui   = true;     // Include menus, portraits and text.
+	bool                            crt_flat = false;    // Override the tube geometry only.
 	Crt                             crt;
 	static const char* const        crt_names[];    // "off", then the tubes.
 	static int                      crt_count();
@@ -558,11 +583,13 @@ struct Light_frame {
 	std::vector<Point_light> lights;    // Nearest first.
 	std::vector<Fountain>    fountains;
 	std::vector<Magic_motes> motes;
+	std::vector<relit::EffectStamp> effect_stamps;
 	std::vector<Leaf_fall>    leaves;
 	std::vector<Smoke_source> smokes;
 	std::vector<Breath>       breaths;
 	std::vector<Wisp>         wisps;
 	std::vector<Walker>       walkers;
+	std::vector<Mist_trail>   mist_trails;
 	std::vector<Wake_point>   wakes;    // Along ships' paths, newest first (wake.frag).
 	std::vector<Footprint>    footprints;
 	std::vector<Impact>       impacts;
@@ -625,11 +652,13 @@ public:
 			const SDL_Surface* surface, const uint32* surface_plane, const uint32* normal_plane,
 			const uint32* ceiling_plane, const unsigned char* effects, const unsigned char* glass, const uint32* tree_front,
 			const unsigned char* albedo, const unsigned char* live, const Light_frame& frame, int origin_x, int origin_y,
-			const SDL_FRect& view);
+			const SDL_FRect& view, bool export_depth = false);
 
 	// Draw the prepared frame's view to 'dst' on the window (null = all of
 	// it).  The window must be the render target.
-	bool draw(const SDL_FRect* dst);
+	// An optional output requests signed surface depth in the alpha channel.
+	// The optional callback composites the interface before a full-screen CRT pass.
+	bool draw(const SDL_FRect* dst, bool* encoded_depth, const std::function<void()>& paint_ui);
 	// Where the game's picture is in the window (0-1; the rest is the
 	// borders): the CRT's glass is fitted to it (crt.frag).
 	void set_game_area(float x, float y, float w, float h) {
@@ -648,7 +677,7 @@ private:
 	};
 
 	bool init();
-	bool resize(int w, int h);
+	bool resize(int w, int h, bool export_depth);
 	bool resize_output(int w, int h);
 	// Make the look's texture from Light_frame::lut (colorlut.h), or with
 	// no name one that changes nothing; and the post pass's state again.
@@ -669,10 +698,11 @@ private:
 			const unsigned char* albedo, const unsigned char* live, const unsigned char* roofs,
 			const unsigned char* heights, const unsigned char* desert, bool raised, const uint16* leaves, const Light_frame::Woodland* woodland,
 			const unsigned char* prints,
-			const unsigned char* rivers);
+			const unsigned char* rivers, const Roof_lighting& roof_lighting, int origin_x, int origin_y);
 
 	SDL_Renderer*          renderer;
 	SDL_GPUDevice*         device;
+	SDL_GPUFence*          hidden_upload = nullptr;
 	SDL_GPUShader*         occlusion_shader = nullptr;
 	SDL_GPUShader*         ao_shader        = nullptr;
 	SDL_GPUShader*         blur_shader      = nullptr;
@@ -698,6 +728,7 @@ private:
 	SDL_GPUTexture*        surface_tex      = nullptr;
 	SDL_GPUTexture*        normal_tex       = nullptr;
 	SDL_GPUTexture*        palette_tex      = nullptr;
+	bool                   packed_effects   = false;    // RGB-D also carries ground height and contact here.
 	SDL_GPUTexture*        effects_tex      = nullptr;
 	SDL_GPUTexture*        ceiling_tex      = nullptr;
 	SDL_GPUTexture*        glass_tex        = nullptr;

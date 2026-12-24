@@ -50,6 +50,15 @@ private:
 	TileRect*                     conv_choices    = nullptr;         // Choices during a conversation.
 	int                           conv_layer      = -1;              // Overlay layer with faces/text.
 	int                           conv_bg_layer   = -1;              // Overlay layer with translucent text backgrounds.
+	// Optional full-color portraits, one per speaker plus the reply portrait.
+	struct Portrait {
+		int shape = -1;
+		int frame = -1;
+		int layer = -1;
+	};
+	std::array<Portrait, 3> portraits;
+	void hide_portraits();
+	bool paint_portrait(Portrait& portrait, const ShapeID& sid, int x, int y, int w, int h);
 	bool                          choices_active  = false;           // Avatar choices are being shown.
 	std::unique_ptr<Conversation_gesture> gesture;
 	uint64 gesture_next_allowed = 0;

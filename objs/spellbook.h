@@ -54,7 +54,7 @@ public:
 		return this;
 	}
 
-	bool has_spell(int spell) {    // Has a spell.
+	bool has_spell(int spell) const {    // Has a spell.
 		const int circle = spell / 8;
 		const int num    = spell % 8;    // # within circle.
 		return (circles[circle] & (1 << num)) != 0;
@@ -71,6 +71,13 @@ public:
 		return bookmark >= 0 ? can_do_spell(act, bookmark) : false;
 	}
 
+	// Only directed combat spells may be used by a standing attack.
+	int attack_spell() const;
+	static Spellbook_object* readied_attack(Actor* actor, bool check_cost = true);
+	bool can_affect(Actor* target) const;
+	bool is_status_spell() const;
+	const char* unavailable_reason(Actor* actor) const;
+
 	// Do the spell.
 	bool do_spell(Actor* act, int spell, bool can_do = false, bool in_combat = false);
 
@@ -79,6 +86,7 @@ public:
 		return bookmark >= 0 ? do_spell(act, bookmark, false, in_combat) : false;
 	}
 
+	static int  damage_spell_shape(int function);
 	static void execute_spell(Actor* act, int spell, bool in_combat = false);
 	// Run usecode function.
 	void activate(int event = 1) override;

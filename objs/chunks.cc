@@ -439,8 +439,24 @@ int Chunk_cache::get_lowest_blocked(
 		int lift,         // Look above this lift.
 		int tx, int ty    // Square to test.
 ) {
-	set_tflags(tx, ty, 255);    // FOR NOW, look up to max.
-	return get_lowest_blocked(lift);
+	// Each allocated level holds eight lifts, two bits per lift.
+	// Roof queries usually find open sky. Skip unallocated and empty
+	// levels instead of copying and testing all 256 lifts per tile.
+	const int tile = ty * c_tiles_per_chunk + tx;
+	const int end  = std::min(int(blocked.size()), 256 / 8);
+	for (int level = std::max(0, lift) / 8; level < end; ++level) {
+		const auto& block = blocked[level];
+		if (!block || !block[tile]) {
+			continue;
+		}
+		const int base = level * 8;
+		for (int i = std::max(0, lift - base); i < 8; ++i) {
+			if (block[tile] & (3 << (2 * i))) {
+				return base + i;
+			}
+		}
+	}
+	return -1;
 }
 
 /*
@@ -769,11 +785,28 @@ void Map_chunk::add_dependencies(
 		if (!cmp && GAME_SI && newobj->get_shapenum() == 0xd1 && obj->get_shapenum() == 0xd1 && obj->get_framenum() == 17) {
 			cmp = 1;
 		}
+		// Low meadow plants can span several tiles. Sorting by the
+		// corner of their box lets them cut through the hind's flank
+		// as it crosses the patch. Include the reach of a moving hoof
+		// beyond the current standing frame, in either insertion order.
+		const Actor* actor = newobj->as_actor();
+		const Actor* other = obj->as_actor();
+		const Actor* hind  = actor ? actor : other;
+		if (hind && !(actor && other) && hind->get_shapenum() == 502) {
+			const auto* plant = actor ? obj : newobj;
+			const int   shape = plant->get_shapenum();
+			if ((shape == 314 || (GAME_SI && shape == 154)) && plant->get_info().get_3d_height() == 1
+				&& plant->get_lift() <= hind->get_lift()) {
+				auto reach = newinfo.area;
+				if (reach.enlarge(c_tilesize).intersects(gwin->get_sort_rect(obj))) {
+					cmp = actor ? 1 : -1;
+				}
+			}
+		}
 		// Sleeping NPCs should render before bedspread covers but after bed
 		// frames.  Only when they actually overlap on screen and share the
 		// same Z level, to avoid affecting walls and objects on the other
 		// side.
-		const Actor* actor = newobj->as_actor();
 		if (actor && (actor->get_framenum() & 0xf) == Actor::sleep_frame) {
 			const int bedshape = obj->get_shapenum();
 			if (bedshape == 696 || bedshape == 1011 || bedshape == 363 || bedshape == 312) {
@@ -791,11 +824,9 @@ void Map_chunk::add_dependencies(
 		// but skip if the override would create a dependency cycle
 		// through a third object (e.g., a wall between them).
 		{
-			const Actor* newactor = newobj->as_actor();
-			const Actor* objactor = obj->as_actor();
-			if (newactor && objactor) {
-				const bool new_asleep = (newactor->get_framenum() & 0xf) == Actor::sleep_frame;
-				const bool obj_asleep = (objactor->get_framenum() & 0xf) == Actor::sleep_frame;
+			if (actor && other) {
+				const bool new_asleep = (actor->get_framenum() & 0xf) == Actor::sleep_frame;
+				const bool obj_asleep = (other->get_framenum() & 0xf) == Actor::sleep_frame;
 				if (new_asleep != obj_asleep) {
 					const TileRect r2 = gwin->get_shape_rect(obj);
 					if (newinfo.area.intersects(r2)) {

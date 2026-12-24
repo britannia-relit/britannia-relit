@@ -18,7 +18,8 @@ bundle: ${EXE_TARGET}
 	$(INSTALL_DATA) $(srcdir)/data/exult.flx $(bundle_name)/Contents/Resources/data
 	$(INSTALL_DATA) $(srcdir)/data/exult_bg.flx $(bundle_name)/Contents/Resources/data
 	$(INSTALL_DATA) $(srcdir)/data/exult_si.flx $(bundle_name)/Contents/Resources/data
-	$(INSTALL_DATA) $(srcdir)/data/relitsfx.flx $(srcdir)/data/hd_lights.txt $(srcdir)/data/respawn.txt \
+	$(INSTALL_DATA) $(srcdir)/data/midisfx.flx $(srcdir)/data/relitsfx.flx $(srcdir)/data/relitsfxsi.flx $(srcdir)/data/bgactions.flx $(srcdir)/data/siactions.flx \
+	  $(srcdir)/data/hd_lights.txt $(srcdir)/data/respawn.txt $(srcdir)/data/townsfolk.txt \
 	  $(srcdir)/data/LiberationSans-Regular.ttf $(srcdir)/data/LiberationSans-Bold.ttf \
 	  $(srcdir)/data/LiberationSerif-Regular.ttf $(srcdir)/data/Liberation-LICENSE.txt \
 	  $(bundle_name)/Contents/Resources/data

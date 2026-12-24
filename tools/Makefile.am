@@ -67,6 +67,20 @@ SUBDIRS = . ucxt $(COMPILER_DIR) $(ASEPRITE_DIR) $(GIMP_DIR) $(MOCKUP_DIR) $(SMO
 bin_PROGRAMS = $(EXPACK_BIN) $(EXTRATOOLS) $(IPACK) $(EXULT_THUMB)
 noinst_PROGRAMS = $(NOINSTTOOLS)
 
+if BUILD_EXULT
+check_PROGRAMS = test-relit-footsteps test-cave-reverb test-cyclops-swing test-actor-space
+test_relit_footsteps_SOURCES = test-relit-footsteps.cc
+test_cave_reverb_SOURCES = test-cave-reverb.cc
+test_cyclops_swing_SOURCES = test-cyclops-swing.cc
+test_actor_space_SOURCES = test-actor-space.cc
+
+check-local: $(check_PROGRAMS)
+	./test-relit-footsteps$(EXEEXT)
+	./test-cave-reverb$(EXEEXT)
+	./test-cyclops-swing$(EXEEXT)
+	./test-actor-space$(EXEEXT)
+endif
+
 expack_SOURCES = \
 	expack.cc
 
@@ -165,6 +179,9 @@ uninstall-hook:
 endif
 
 EXTRA_DIST = \
+	audit_relit_sounds.py \
+	combat_sounds.py \
+	relit_base_sounds.py \
 	intrins1.txt \
 	intrins2.txt \
 	README \

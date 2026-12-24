@@ -32,6 +32,7 @@ private:
 	enum button_ids {
 		id_first     = 0,
 		id_load_save = id_first,
+		id_world,
 		id_video_options,
 		id_ui_options,
 		id_audio_options,
@@ -69,6 +70,7 @@ public:
 	}
 
 	void loadsave();
+	void world_manager();
 	void lighting_options();
 	void video_options();
 	void ui_options();

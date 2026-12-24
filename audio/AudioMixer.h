@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "common_types.h"
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -34,6 +35,9 @@ namespace Pentagram {
 	class AudioChannel;
 	class AudioSample;
 	class SDLAudioDevice;
+	class CaveReverb;
+
+	enum class SoundGroup { normal, impact, weight, breath, swing, presence, spell, condition };
 
 	class AudioMixer {
 	public:
@@ -52,9 +56,15 @@ namespace Pentagram {
 
 		void reset();
 
+		enum class Space { open, room, cave };
+
+		void setSpace(Space space) {
+			acoustics.store(space, std::memory_order_relaxed);
+		}
+
 		sint32 playSample(
 				AudioSample* sample, int loop, int priority, bool paused = false, uint32 pitch_shift = AUDIO_DEF_PITCH,
-				int lvol = AUDIO_MAX_VOLUME, int rvol = AUDIO_MAX_VOLUME);
+				int lvol = AUDIO_MAX_VOLUME, int rvol = AUDIO_MAX_VOLUME, SoundGroup group = SoundGroup::normal);
 		bool   isPlaying(sint32 instance_id) const;
 		bool   isPlaying(AudioSample* sample) const;
 		bool   isPlayingVoice() const;
@@ -96,10 +106,14 @@ namespace Pentagram {
 	private:
 		bool                audio_ok;
 		uint32              sample_rate;
-		bool                stereo;
-		MyMidiPlayer*       midi;
-		int                 midi_volume;
-		std::vector<sint16> internal_buffer;
+		bool                        stereo;
+		MyMidiPlayer*               midi;
+		int                         midi_volume;
+		std::vector<sint16>         internal_buffer;
+		std::vector<sint16>         world_buffer;
+		std::unique_ptr<CaveReverb> cave;
+		std::atomic<Space>          acoustics{Space::open};
+		int                         focus = 0;
 
 		std::vector<AudioChannel> channels;
 		sint32                    id_counter;

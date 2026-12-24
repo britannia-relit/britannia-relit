@@ -310,6 +310,10 @@ void Time_queue::activate_mapedit(uint32 curtime    // Current time.
 	}
 }
 
+uint32 Time_queue::active_ticks() const {
+	return (paused ? pause_time : Game::get_ticks()) - paused_ticks;
+}
+
 /*
  *  Resume after a pause.
  */
@@ -324,6 +328,7 @@ void Time_queue::resume(uint32 curtime) {
 	if (diff < 0) {    // Should not happen.
 		return;
 	}
+	paused_ticks += diff;
 	// Only shift entries that were added during THIS pause cycle
 	for (auto& it : data) {
 		Time_sensitive* obj = it.handler ? it.handler : it.sp_handler.get();

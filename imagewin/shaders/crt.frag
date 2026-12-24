@@ -32,7 +32,7 @@
  *  - Linear light throughout: the picture taken in at a CRT's 2.4 gamma
  *    and given out at 2.2, as the shaders do.
  *
- *  crt (Frame uniforms): x on, y mask kind (0 none, 1 grille, 2 slot,
+ *  crt (Frame uniforms): x on (2 with UI coverage), y mask kind (0 none, 1 grille, 2 slot,
  *  3 shadow), z curvature, w mask strength.  crt2: x scanline strength,
  *  y narrowest beam, z widest beam (widths in rows), w halation.  crt3:
  *  x brightness, y softness along the line (source pixels), z the
@@ -130,10 +130,12 @@ void main() {
 	vec2  lb     = 0.5 + c * bend;
 	vec2  uv     = a0 + lb * as;
 	vec2  edge_d = min(lb, 1.0 - lb) * as * out_size;    // Screen pixels in from the picture's edge.
-	float round_px = max(crt3.w * as.y * out_size.y, 1.0);
-	vec2  q      = max(vec2(round_px) - edge_d, 0.0);
-	float inside = clamp(min(edge_d.x, edge_d.y) + 0.5, 0.0, 1.0)
-			* clamp(round_px - length(q) + 0.5, 0.0, 1.0);
+	float inside = clamp(min(edge_d.x, edge_d.y) + 0.5, 0.0, 1.0);
+	if (crt3.w > 0.0) {
+		float round_px = max(crt3.w * as.y * out_size.y, 1.0);
+		vec2 q = max(vec2(round_px) - edge_d, 0.0);
+		inside *= clamp(round_px - length(q) + 0.5, 0.0, 1.0);
+	}
 	if (inside <= 0.0) {
 		o_color = vec4(0.0, 0.0, 0.0, 1.0);
 		return;
@@ -158,6 +160,19 @@ void main() {
 	// picture as it is, softened along the line.
 	vec3 flat_col = mix(c0, c1, smoothstep(0.0, 1.0, f));
 	vec3 col      = mix(flat_col, lines * 2.0, crt2.x);
+
+	// UI glyphs may be finer than a game pixel. Sample them at their
+	// displayed resolution, with the same scanline phase and phosphors.
+	// Keep a little beam spread without losing narrow strokes.
+	if (crt.x > 1.5) {
+		vec4 ui = texture(u_img, uv);
+		if (ui.a > 0.0) {
+			vec3 ink = decode(ui.rgb);
+			vec3 gain = 2.0 * (beam(ink, f) + beam(ink, 1.0 - f));
+			vec3 detail = ink * mix(vec3(1.0), gain, 0.65 * crt2.x);
+			col = mix(col, detail, ui.a * 0.88);
+		}
+	}
 
 	// Halation: light spreading in the glass from what's bright nearby.
 	if (crt2.w > 0.0) {

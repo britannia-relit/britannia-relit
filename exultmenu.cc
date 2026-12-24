@@ -271,8 +271,12 @@ std::unique_ptr<MenuList> ExultMenu::create_main_menu(int first) {
 	for (int i = first; i < last; i++) {
 		const int         menux     = xpos + (i % 2) * gwin->get_win()->get_full_width() / 2 + gwin->get_win()->get_start_x();
 		const ModManager& exultgame = game_list[i];
-		const bool have_sfx = Audio::have_config_sfx(exultgame.get_cfgname()) || Audio::have_roland_sfx(exultgame.get_game_type())
-							  || Audio::have_sblaster_sfx(exultgame.get_game_type()) || Audio::have_midi_sfx();
+		const auto type = exultgame.get_game_type();
+		const bool have_sfx = type == BLACK_GATE || type == SERPENT_ISLE
+				? Audio::have_relit_sfx(type) && Audio::can_sfx("bgactions.flx")
+						  && (type != SERPENT_ISLE || Audio::can_sfx("siactions.flx"))
+				: Audio::have_config_sfx(exultgame.get_cfgname()) || Audio::have_roland_sfx(type)
+						  || Audio::have_sblaster_sfx(type) || Audio::have_midi_sfx();
 
 		Shape_frame* sfxicon = exult_flx.get_shape(EXULT_FLX_SFX_ICON_SHP, have_sfx ? 1 : 0);
 		auto*        entry   = new MenuGameEntry(fonton, font, exultgame.get_menu_string().c_str(), sfxicon, menux, ypos);

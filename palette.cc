@@ -72,8 +72,9 @@ void Palette::take(Palette* pal) {
 	palette          = pal->palette;
 	lighting_palette = pal->lighting_palette;
 	brightness       = pal->brightness;
-	faded_out     = pal->faded_out;
-	fades_enabled = pal->fades_enabled;
+	border255        = pal->border255;
+	faded_out        = pal->faded_out;
+	fades_enabled    = pal->fades_enabled;
 	memcpy(pal1, pal->pal1, 768);
 	memcpy(pal2, pal->pal2, 768);
 }
@@ -108,37 +109,50 @@ void Palette::fade(
  *  Flash the current palette red.
  */
 
-namespace {
-	// Puts the palette back after a red flash.
-	class Unflash_red : public Time_sensitive {
-		Palette* pal;
-		int      savepal;
+class Palette::Unflash_red final : public Time_sensitive {
+	Palette* owner;
 
-	public:
-		Unflash_red(Palette* p, int save) : pal(p), savepal(save) {}
+public:
+	const Palette saved;    // Includes unnumbered palettes in a dawn/dusk transition.
 
-		void handle_event(unsigned long curtime, uintptr udata) override {
-			ignore_unused_variable_warning(curtime, udata);
-			if (pal->get_palette_index() == PALETTE_RED) {    // (Unless something's changed it since.)
-				pal->set(savepal);
-				Game_window::get_instance()->set_painted();
-			}
-			delete this;
+	explicit Unflash_red(Palette* pal) : owner(pal), saved(*pal) {}
+
+	void handle_event(unsigned long, uintptr) override {
+		// An early restore may already have been followed by a new hit.
+		if (owner->red_flash.lock().get() == this) {
+			owner->end_flash_red();
 		}
-	};
-}    // namespace
+	}
+};
+
+void Palette::end_flash_red() {
+	const auto flash = red_flash.lock();
+	red_flash.reset();
+	if (!flash || palette != PALETTE_RED) {
+		return;
+	}
+	const Palette& saved = flash->saved;
+	palette          = saved.palette;
+	lighting_palette = saved.lighting_palette;
+	border255        = saved.border255;
+	memcpy(pal1, saved.pal1, sizeof(pal1));
+	memcpy(pal2, saved.pal2, sizeof(pal2));
+	if (!faded_out) {
+		apply(false);
+		Game_window::get_instance()->set_painted();
+	}
+}
 
 void Palette::flash_red() {
-	// (For a tenth of a second, without stopping the game: it used to wait
-	// with everything stood still, a hitch in smooth play.)
-	const int savepal = palette;
-	if (savepal == PALETTE_RED) {
-		return;    // (Already flashing.)
+	if (palette == PALETTE_RED) {
+		return;
 	}
-	set(PALETTE_RED);    // Palette 8 is the red one.
+	auto flash = std::make_shared<Unflash_red>(this);
+	red_flash  = flash;
+	set(PALETTE_RED, -1, false);    // Present once with the rest of the hit.
 	Game_window* gwin = Game_window::get_instance();
 	gwin->set_painted();
-	gwin->get_tqueue()->add(Game::get_ticks() + 100, new Unflash_red(this, savepal), uintptr(0));
+	gwin->get_tqueue()->add(Game::get_ticks() + 100, flash, uintptr(0));
 }
 
 /*
@@ -604,7 +618,7 @@ std::unique_ptr<Palette> Palette::create_intermediate(const Palette& to, int nst
 	memset(newpal->pal2, 0, 768);
 	newpal->border255        = true;
 	newpal->lighting_palette = 2 * pos >= nsteps ? to.lighting_number() : lighting_number();
-	newpal->apply(true);
+	// Palette_transition::set_step applies this before the next presentation.
 	return newpal;
 }
 

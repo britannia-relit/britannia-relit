@@ -24,6 +24,7 @@
 
 #include "devscript.h"
 
+#include "Audio.h"
 #include "actors.h"
 #include "barge.h"
 #include "cheat.h"
@@ -33,9 +34,11 @@
 #include "tactical.h"
 #include "terrain.h"
 #include "respawn.h"
+#include "townsfolk.h"
 #include "Gump_manager.h"
 #include "egg.h"
 #include "effects.h"
+#include "game.h"
 #include "gamemap.h"
 #include "gamerend.h"
 #include "objiter.h"
@@ -193,6 +196,24 @@ namespace {
 			Uint64 ms = 0;
 			in >> ms;
 			return ms;
+		} else if (cmd == "sfx_audit") {
+			Audio::get_ptr()->audit_sfx();
+			return 0;
+		} else if (cmd == "action_sfx") {    // Preview a route through the game's digital mixer.
+			std::string key;
+			int fallback = -1;
+			in >> key >> fallback;
+			const int sample = Audio::action_sfx(key, fallback);
+			Audio* audio = Audio::get_ptr();
+			if (audio && sample < 0) {
+				audio->missing_sfx(key);
+			}
+			const int channel = audio && sample >= 0 ? audio->play_sound_effect(sample) : -1;
+			std::cout << "[dev] action sound " << key << " sample " << sample << " channel " << channel << std::endl;
+			if (channel >= 0) {
+				audio->stop_sound_effect(channel);
+			}
+			return 0;
 		} else if (cmd == "click") {
 			int count = 1;
 			in >> count;
@@ -375,6 +396,13 @@ namespace {
 			if (advance) {
 				clock->increment(advance);
 			}
+			// Optionally select a minute between the usual quarter-hour ticks.
+			std::string mode;
+			if (in >> mode && mode == "exact" && hour >= 0 && hour < 24 && minute >= 0 && minute < 60) {
+				clock->set_hour(hour);
+				clock->set_minute(minute);
+				clock->increment(0);
+			}
 			gwin->set_all_dirty();
 			return 100;
 		} else if (cmd == "light") {
@@ -506,6 +534,11 @@ namespace {
 			int dy     = 0;
 			int reps   = 40;
 			in >> sprite >> dx >> dy >> reps;
+			auto& sprites = Shape_manager::get_instance()->get_file(SF_SPRITES_VGA);
+			if (sprite < 0 || sprite >= sprites.get_num_shapes() || sprites.get_num_frames(sprite) <= 0) {
+				std::cerr << "[dev] skipping missing sprite " << sprite << std::endl;
+				return 0;
+			}
 			Tile_coord t = gwin->get_main_actor()->get_tile();
 			t.tx += dx;
 			t.ty += dy;
@@ -524,7 +557,7 @@ namespace {
 			return 50;
 		} else if (cmd == "weather") {
 			// Start weather as the game does: rain (gentle), storm, snow, fog
-			// or lightning, lasting some game minutes.
+			// lightning or magic sparkles, lasting some game minutes.
 			std::string kind;
 			int         minutes = 60;
 			in >> kind >> minutes;
@@ -541,6 +574,8 @@ namespace {
 				eman->add_effect(std::make_unique<Fog_effect>(minutes, 0));
 			} else if (kind == "lightning") {
 				eman->add_effect(std::make_unique<Lightning_effect>(minutes, 0));
+			} else if (kind == "sparkle") {
+				eman->add_effect(std::make_unique<Sparkle_effect>(minutes));
 			} else if (kind == "clear") {    // (The seasons' weather too, as the test window's Clear.)
 				eman->remove_weather_effects();
 				Climate::get().quiet = true;
@@ -773,15 +808,24 @@ namespace {
 			Tile_coord  at(0, 0, 0);
 			std::string must;
 			in >> at.tx >> at.ty >> at.tz >> must;
-			Game_map*       map = gwin->get_map();
-			Object_iterator next(map->get_chunk(at.tx / c_tiles_per_chunk, at.ty / c_tiles_per_chunk)->get_objects());
-			Game_object*    obj;
-			int             hatched = 0;
-			while ((obj = next.get_next()) != nullptr) {
-				Egg_object* egg = obj->as_egg();
-				if (egg && obj->get_tile() == at) {
-					egg->hatch(gwin->get_main_actor(), must == "must");
-					hatched++;
+			// A one-shot can remove itself, and a teleport can move
+			// the party out of this chunk. Finish iterating before hatching.
+			std::vector<Game_object_weak> targets;
+			{
+				Object_iterator next(
+						gwin->get_map()->get_chunk(at.tx / c_tiles_per_chunk, at.ty / c_tiles_per_chunk)->get_objects());
+				while (auto* obj = next.get_next()) {
+					if (obj->as_egg() && obj->get_tile() == at) {
+						targets.push_back(obj->weak_from_this());
+					}
+				}
+			}
+			int hatched = 0;
+			for (auto& weak : targets) {
+				auto obj = weak.lock();
+				if (obj && obj->get_chunk() && obj->get_map() == gwin->get_map() && obj->get_tile() == at) {
+					obj->as_egg()->hatch(gwin->get_main_actor(), must == "must");
+					++hatched;
 				}
 			}
 			std::cout << "[dev] hatch: " << hatched << " eggs at " << at.tx << " " << at.ty << " " << at.tz << std::endl;
@@ -934,13 +978,15 @@ namespace {
 			obj->move(Tile_coord(av.tx + dx, av.ty + dy, av.tz));
 			gwin->set_all_dirty();
 			return 50;
-		} else if (cmd == "walk") {    // walk <dx> <dy>: the Avatar walks that many tiles.
+		} else if (cmd == "walk") {    // walk <dx> <dy> [ms per tile]: walk that many tiles.
 			int dx = 0;
 			int dy = 0;
 			in >> dx >> dy;
 			Actor*           av = gwin->get_main_actor();
 			const Tile_coord t  = av->get_tile();
-			av->walk_to_tile(t.tx + dx, t.ty + dy, t.tz);
+			int speed = 250;
+			in >> speed;
+			av->walk_to_tile(t.tx + dx, t.ty + dy, t.tz, std::max(1, speed));
 			return 50;
 		} else if (cmd == "sail") {    // sail <dx> <dy>: the nearest ship (barge) sails that far; sail on|off: under way (steered with the mouse, no deed needed), or stopped.
 			std::string a;
@@ -1198,7 +1244,7 @@ namespace {
 		} else if (cmd == "crt") {
 			// crt [off|tv|pvm|arcade] [setting value]...: the CRT screen
 			// (crt.frag; not saved).  Settings: mask (0-3), curve, maskstr,
-			// scan, beammin, beammax, halo, bright, soft, triad, corners.
+			// scan, beammin, beammax, halo, bright, soft, triad, corners, ui, flat.
 			Light_frame& f = Light_frame::get();
 			std::string  a;
 			while (in >> a) {
@@ -1214,7 +1260,11 @@ namespace {
 					continue;
 				}
 				Light_frame::Crt& t = f.crt;
-				if (a == "mask") {
+				if (a == "ui") {
+					f.crt_ui = v != 0;
+				} else if (a == "flat") {
+					f.crt_flat = v != 0;
+				} else if (a == "mask") {
 					t.mask = int(v);
 				} else if (a == "curve") {
 					t.curvature = v;
@@ -1239,10 +1289,11 @@ namespace {
 				}
 			}
 			const Light_frame::Crt& t = f.crt;
-			std::cout << "[dev] crt " << Light_frame::crt_names[f.crt_kind] << ": mask " << t.mask << " curve " << t.curvature
+			std::cout << "[dev] crt " << Light_frame::crt_names[f.crt_kind] << ": mask " << t.mask << " curve " << (f.crt_flat ? 0.0f : t.curvature)
 					  << " maskstr " << t.mask_str << " scan " << t.scanlines << " beammin " << t.beam_min << " beammax "
 					  << t.beam_max << " halo " << t.halation << " bright " << t.brightness << " soft " << t.softness
-					  << " triad " << t.triad << " corners " << t.corners << std::endl;
+					  << " triad " << t.triad << " corners " << (f.crt_flat ? 0.0f : t.corners)
+					  << " ui " << f.crt_ui << " flat " << f.crt_flat << std::endl;
 			gwin->set_all_dirty();
 			return 50;
 		} else if (cmd == "cheats") {    // cheats on|off: Exult's cheat keys (F2 etc.; saved in the config).
@@ -1367,6 +1418,17 @@ namespace {
 					std::cout << "[dev] no room for reagent " << f << std::endl;
 				}
 			}
+			gwin->set_all_dirty();
+			return 50;
+		} else if (cmd == "exhibit") {    // Stationary, friendly actor for rendering checks.
+			int shape, dx, dy;
+			auto& shapes = Shape_manager::get_instance()->get_shapes();
+			if (!(in >> shape >> dx >> dy) || shape < 0 || shape >= shapes.get_num_shapes()
+				|| shapes.get_num_frames(shape) <= 0 || dx < -128 || dx > 128 || dy < -128 || dy > 128) {
+				return 0;
+			}
+			const Tile_coord av = gwin->get_main_actor()->get_tile();
+			Monster_actor::create(shape, Tile_coord(av.tx + dx, av.ty + dy, av.tz), Schedule::wait, Actor::good, true, true);
 			gwin->set_all_dirty();
 			return 50;
 		} else if (cmd == "spawn") {    // spawn <shape> [n]: hostile monsters a few tiles from the Avatar, fighting.
@@ -1577,6 +1639,9 @@ namespace {
 			for (const Walker& w : Light_frame::get().walkers) {
 				std::cout << "[dev]   walker at screen " << int(w.x - w.z) << "," << int(w.y - w.z) << " z " << w.z << " r "
 						  << w.radius << " v " << w.vx << "," << w.vy << " ground " << int(w.ground) << std::endl;
+			}
+			for (const Mist_trail& m : Light_frame::get().mist_trails) {
+				std::cout << "[dev]   mist trail " << m.x << "," << m.y << " from " << m.tail_x << "," << m.tail_y << std::endl;
 			}
 			for (const Smoke_source& m : Light_frame::get().smokes) {
 				std::cout << "[dev]   smoke from screen " << int(m.x - m.z) << "," << int(m.y - m.z) << " z " << m.z
@@ -1789,6 +1854,9 @@ namespace {
 				std::cout << "[pose] " << number << " shape " << npc->get_shapenum() << " frame " << npc->get_framenum()
 				          << " pos " << t.tx << ' ' << t.ty << ' ' << t.tz << " hp " << npc->get_property(Actor::health) << std::endl;
 			}
+			return 0;
+		} else if (cmd == "townsfolk") {    // townsfolk: the extra townspeople and where they are.
+			Townsfolk::report(std::cout);
 			return 0;
 		} else if (cmd == "npc") {
 			// Where are the townsfolk whose name contains the text?
@@ -2722,6 +2790,11 @@ bool Dev_script::active() {
 }
 
 void Dev_script::tick() {
+	// setup_game() presents a loading screen after creating the Avatar,
+	// before the cursor and world are ready for input or a save reload.
+	if (!Mouse::mouse()) {
+		return;
+	}
 	static bool running = false;    // Commands can show frames themselves.
 	if (track_frames > 0) {
 		Game_window* gw = Game_window::get_instance();
@@ -2767,6 +2840,8 @@ void Dev_script::tick() {
 		const double  land         = Terrain::get().making_ms();
 		std::cout << " reads " << Game_map::schunks_read - last_reads << " " << Game_map::schunk_ms - last_read_ms << " land "
 				  << land - last_land << " resorts " << Map_chunk::resorts - last_sorts << " " << Map_chunk::resort_ms - last_sort_ms
+				  << " game_ms " << Game::get_ticks() << " hit_stop " << Game::in_hit_stop()
+				  << " lights " << Light_frame::get().lights.size() << " impacts " << Light_frame::get().impacts.size()
 				  << std::endl;
 		last_reads   = Game_map::schunks_read;
 		last_read_ms = Game_map::schunk_ms;

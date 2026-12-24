@@ -26,6 +26,7 @@
 
 #include "gamerend.h"
 
+#include "Audio.h"
 #include "Gump.h"
 #include "Gump_manager.h"
 #include "actors.h"
@@ -39,14 +40,20 @@
 #include "gameclk.h"
 #include "gamemap.h"
 #include "game.h"
+#include "relit_sounds.h"
+#include "relief/paving.h"
 #include "treelayer.h"
 #include "gamewin.h"
 #include "tactical.h"
 #include "terrain.h"
+#include "worldeditor.h"
 #include "hdlights.h"
 #include "ibuf8.h"
 #include "ignore_unused_variable_warning.h"
 #include "lightrender.h"
+#include "relief/effect-depth.h"
+#include "relief/ground-relief.h"
+#include "relief/rook-depth.h"
 #include "objiter.h"
 #include "palette.h"
 #include "perf.h"
@@ -211,6 +218,9 @@ struct Chunk_floors {
 	Uint64                                                    made = 0;
 };
 
+// Cave walls only join other cave walls. A platform or doorway at the
+// same lift must not close off a cave mouth.
+template <bool cave>
 static const Chunk_floors& Floors_of(int cx, int cy, Uint64 now) {
 	static std::map<int, Chunk_floors> cache;
 	const int                          key = cy * c_num_chunks + cx;
@@ -238,10 +248,17 @@ static const Chunk_floors& Floors_of(int cx, int cy, Uint64 now) {
 			while ((obj = next.get_next()) != nullptr) {
 				const Shape_info& info = obj->get_info();
 				const int         top  = obj->get_lift() + info.get_3d_height();
-				if (obj->as_actor() || top > 15 || !Is_floor_piece(info)) {
+				if (obj->as_actor() || top > 15) {
 					continue;
 				}
 				const int frame = obj->get_framenum();
+				if constexpr (cave) {
+					if (info.is_door() || Hd_object_table::get().material(obj->get_shapenum(), frame) != Gbuf::Cave) {
+						continue;
+					}
+				} else if (!Is_floor_piece(info)) {
+					continue;
+				}
 				const int ex    = dx * c_tiles_per_chunk + obj->get_tx();
 				const int ey    = dy * c_tiles_per_chunk + obj->get_ty();
 				const int sx    = ex - info.get_3d_xtiles(frame) + 1;
@@ -258,10 +275,11 @@ static const Chunk_floors& Floors_of(int cx, int cy, Uint64 now) {
 }
 
 // Is a floor piece's top at lift 'top' on the tile (absolute)?
-static bool Floor_top_at(int tx, int ty, int top, Uint64 now) {
+static bool Floor_top_at(int tx, int ty, int top, Uint64 now, bool cave) {
 	tx                    = (tx + c_num_tiles) % c_num_tiles;
 	ty                    = (ty + c_num_tiles) % c_num_tiles;
-	const Chunk_floors& f = Floors_of(tx / c_tiles_per_chunk, ty / c_tiles_per_chunk, now);
+	const int cx = tx / c_tiles_per_chunk, cy = ty / c_tiles_per_chunk;
+	const Chunk_floors& f = cave ? Floors_of<true>(cx, cy, now) : Floors_of<false>(cx, cy, now);
 	return f.tops[size_t((ty % c_tiles_per_chunk) * c_tiles_per_chunk + tx % c_tiles_per_chunk)] & (1u << top);
 }
 
@@ -430,6 +448,33 @@ static bool In_swamp(const Game_object* obj, int xtiles, int ytiles) {
 	return swamp > water;
 }
 
+// Only known four-tile roofs use these surface profiles. Keep glass,
+// damaged sections and custom shapes on the original lighting path.
+static Roof_lighting::Cover Roof_cover(int shape) {
+	using Cover = Roof_lighting::Cover;
+	switch (shape) {
+	case 156: case 908: case 966:
+		return Cover::Clay;
+	case 161: case 162:
+		return Cover::Thatch;
+	case 164: case 165: case 166: case 167: case 169: case 962: case 963:
+		return Cover::Slate;
+	case 170: case 171: case 172: case 173: case 174: case 175: case 176: case 891: case 956:
+		return Cover::Wood;
+	default:
+		return Cover::Plain;
+	}
+}
+
+static bool luminous_unicorn(const Game_object* obj) {
+	if (obj->get_shapenum() != 375 || !(GAME_BG || GAME_SI)) {
+		return false;
+	}
+	const Actor* act = obj->as_actor();
+	return act && !act->is_dead() && !act->get_flag(Obj_flags::invisible)
+		   && !act->get_flag(GAME_BG ? Obj_flags::bg_dont_render : Obj_flags::dont_render);
+}
+
 // 'on_land': lit as standing on the land there (terrain.h).  Not the flat
 // pieces of ground painted with the flats: those slope with it, as they're
 // given the land's lie a pixel at a time (Paint_terrain_relief).
@@ -445,6 +490,11 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 	Gbuf_stamp s      = Gbuf_stamp::object_box(
             x, y, obj->get_lift(), info.get_3d_xtiles(frame), info.get_3d_ytiles(frame), height, actor ? Gbuf::Actor : 0);
 	s.material = actor ? Gbuf::Person : Hd_object_table::get().material(obj->get_shapenum(), obj->get_framenum());
+	// The raised flagstones share the polished material with wooden
+	// floors. Only their top faces join the stone floor relief pass.
+	if (s.material == Gbuf::Polished && (obj->get_shapenum() == 1014 || obj->get_shapenum() == 1016)) {
+		s.material |= Gbuf::Mapped;
+	}
 	// (Lit as lower than its box: its art is lower and more open.)
 	if (const int lifts = actor ? -1 : Hd_object_table::get().lit_height(obj->get_shapenum()); lifts >= 0) {
 		s.zb = std::min(s.zb, s.za + 4 * lifts);
@@ -503,8 +553,8 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 			s.snap_top = s.zb - s.za + 1;
 		}
 		break;
-	case Gbuf::Roof:    // Roofs only show their tops; this hides the seams
-						// where the pieces meet.
+	case Gbuf::Roof:    // Give adjoining pieces a common base. The lighting
+						// pass pitches the whole roof after painting.
 		s.bevel    = 3;
 		s.snap_top = s.zb - s.za + 1;
 		break;
@@ -527,6 +577,29 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 			}
 		}
 		break;
+	}
+	// The crown extends well beyond the tree's footprint. Measure its
+	// reach from the frame, so it curves the same way on the wind sheet
+	// and when painted directly. Leave flat forest tiles alone.
+	if (s.material == Gbuf::Forest && (height > 1 || obj->get_shapenum() == 643)) {
+		if (const Shape_frame* art = obj->get_shape()) {
+			s.profile = Gbuf_stamp::Crown;
+			s.bevel   = std::max(4.0f, 0.5f * (art->get_xleft() + art->get_yabove()));
+		}
+	} else if (s.material == Gbuf::Solid && (GAME_BG || GAME_SI)) {
+		// Both games use the same shop signs, street boards and posts.
+		// The two diagonal braces (379 frames 5 and 6) aren't boards.
+		const int shape = obj->get_shapenum();
+		const int fr    = frame & 31;
+		if (shape == 713) {
+			s.profile = fr >= 2 && fr <= 5 ? Gbuf_stamp::Thin_post : Gbuf_stamp::Post;
+		} else if (shape == 360 || shape == 361 || (shape == 379 && (fr <= 4 || (fr >= 7 && fr <= 10)))) {
+			if (const Shape_frame* art = obj->get_shape()) {
+				const bool east = (shape == 361 || (shape == 379 && fr <= 4)) != ((frame & 32) != 0);
+				s.profile       = east ? Gbuf_stamp::Board_east : Gbuf_stamp::Board_south;
+				s.board_height  = uint8(std::clamp(east ? art->get_xleft() : art->get_yabove(), 1, 255));
+			}
+		}
 	}
 	// Mountain ranges include tall, narrow pieces as well as flat ones.
 	// Their box sides are joins, not exposed edges: let the art's relief
@@ -621,7 +694,8 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 	// Floors and carpets: where the next piece carries the floor on at the
 	// same level, there's no edge to round off (the bevel showed as a line
 	// at every join).  Ones with no thickness lie flush all round.
-	if (!actor && Is_floor_piece(info)) {
+	const bool cave = (s.material & 15) == Gbuf::Cave && !info.is_door() && height > 0;
+	if (!actor && (Is_floor_piece(info) || cave)) {
 		const int height = info.get_3d_height();
 		const int top    = obj->get_lift() + height;
 		if (height == 0) {
@@ -631,10 +705,14 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 			const Uint64     now = SDL_GetTicks();
 			s.joined_east = s.joined_south = true;
 			for (int i = 0; i < info.get_3d_ytiles(frame) && s.joined_east; i++) {
-				s.joined_east = Floor_top_at(t.tx + 1, t.ty - i, top, now);
+				s.joined_east = Floor_top_at(t.tx + 1, t.ty - i, top, now, cave);
 			}
 			for (int i = 0; i < info.get_3d_xtiles(frame) && s.joined_south; i++) {
-				s.joined_south = Floor_top_at(t.tx - i, t.ty + 1, top, now);
+				s.joined_south = Floor_top_at(t.tx - i, t.ty + 1, top, now, cave);
+			}
+			// Leave silhouettes used to mask the interior at their original depth.
+			if (cave && (s.joined_east || s.joined_south) && !relit::ground_map(obj, s)) {
+				s.joined_east = s.joined_south = false;
 			}
 		}
 	}
@@ -674,6 +752,10 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 		&& Hd_object_table::get().is_solid_shade(obj->get_shapenum(), obj->get_framenum())) {
 		s.glow_kind = 12;
 	}
+	if (!actor && s.glow == 0 && s.glow_kind == 0 && (GAME_BG || GAME_SI)
+		&& relit::plank_object(obj->get_shapenum(), frame, GAME_SI)) {
+		s.glow_kind = relit::plank_tag;
+	}
 	if (!actor && s.glow == 0 && s.glow_kind == 0 && (s.material & 15) == Gbuf::Solid) {
 		const auto finish = Hd_object_table::get().finish(obj->get_shapenum());
 		if (finish >= Hd_object_table::Timber) {
@@ -681,6 +763,10 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 		}
 	}
 	Game_render::apply_magic_glow(s, obj->get_shapenum());
+	if (actor && luminous_unicorn(obj)) {
+		// The coat catches a moving pearly highlight, confined to its art.
+		Game_render::apply_aura(s, 0.60f, 11);
+	}
 	if (on_land) {
 		s.raise(Terrain::get().under_object(obj));    // (As it's drawn, when the land's raised.)
 	}
@@ -1024,14 +1110,17 @@ static Point_light Light_for(const Hd_light& kind, int brightness) {
 
 namespace {
 	struct Sprite_glow {
+		std::vector<uint8> rise;    // Effect mask, independent of brightness.
 		int   pixels = 0;    // Bright pixels.
 		float r = 0, g = 0, b = 0;    // Their average colour, linear, max 1.
 	};
 }    // namespace
 
-static const Sprite_glow& Glow_of(const ShapeID& sprite) {
-	static std::map<std::pair<int, int>, Sprite_glow> cache;
-	const auto key = std::make_pair(sprite.get_shapenum(), sprite.get_framenum());
+static const Sprite_glow& Glow_of(const ShapeID& sprite, relit::EffectForm form) {
+	// Object art and spell art can have the same shape and frame numbers.
+	// Map entries own the masks referenced by the frame until upload.
+	static std::map<std::tuple<ShapeFile, int, int, relit::EffectForm, bool>, Sprite_glow> cache;
+	const auto key = std::make_tuple(sprite.get_shapefile(), sprite.get_shapenum(), sprite.get_framenum(), form, bool(GAME_SI));
 	auto       it  = cache.find(key);
 	if (it != cache.end()) {
 		return it->second;
@@ -1043,12 +1132,19 @@ static const Sprite_glow& Glow_of(const ShapeID& sprite) {
 		Image_buffer8 ib(frame->get_width(), frame->get_height());
 		ib.fill8(255);
 		frame->paint(&ib, frame->get_xleft(), frame->get_yabove());
+		if (form != relit::EffectForm::Flat) {
+			glow.rise.resize(frame->get_width() * frame->get_height());
+		}
 		float sum[3] = {0, 0, 0};
 		for (int y = 0; y < frame->get_height(); y++) {
 			for (int x = 0; x < frame->get_width(); x++) {
 				const int c = ib.get_pixel8(x, y);
 				if (c == 255) {
 					continue;
+				}
+				if (!glow.rise.empty()) {
+					glow.rise[y * frame->get_width() + x] = relit::effect_rise(
+							form, x, y, frame->get_width(), frame->get_height(), frame->get_xleft(), frame->get_yabove());
 				}
 				const unsigned char* rgb    = pal + 3 * c;
 				const int            bright = std::max({rgb[0], rgb[1], rgb[2]});
@@ -1068,14 +1164,77 @@ static const Sprite_glow& Glow_of(const ShapeID& sprite) {
 			glow.b = sum[2] / top;
 		}
 	}
-	return cache.emplace(key, glow).first->second;
+	return cache.emplace(key, std::move(glow)).first->second;
+}
+
+namespace {
+	struct Unicorn_horn {
+		float x = 0, y = 0;      // Tip relative to the frame's hot spot.
+		float dx = 0, dy = 0;    // From tip back to the brow.
+		int height = 0;
+		const void* data = nullptr;
+	};
+}    // namespace
+
+// Only the horn uses palette entries 51-55. Its narrow tip is the pixel
+// farthest from the centre of that tapered cluster, even in reflected poses.
+static const Unicorn_horn& unicorn_horn(Shape_frame* frame, const Gbuf_stamp& box) {
+	static std::map<const Shape_frame*, Unicorn_horn> cache;
+	if (cache.size() >= 128) {
+		cache.clear();
+	}
+	auto& horn = cache[frame];
+	if (!frame || horn.data == frame->get_data()) {
+		return horn;
+	}
+	horn = {};
+	horn.data = frame->get_data();
+	const auto& pose = relit::cached_pose(frame, box, relit::Relief::None);
+	if (!pose.opaque) {
+		return horn;
+	}
+	Image_buffer8 ib(frame->get_width(), frame->get_height());
+	ib.fill8(255);
+	frame->paint(&ib, frame->get_xleft(), frame->get_yabove());
+	std::vector<std::pair<int, int>> gold;
+	float cx = 0, cy = 0;
+	for (int y = 0; y < frame->get_height(); ++y) {
+		for (int x = 0; x < frame->get_width(); ++x) {
+			const int c = ib.get_pixel8(x, y);
+			if (c >= 51 && c <= 55) {
+				gold.emplace_back(x, y);
+				cx += x;
+				cy += y;
+				// The upright horn can rise above the collision box.
+				horn.height = std::max(horn.height, int(pose.height[y * pose.w + x]));
+			}
+		}
+	}
+	if (gold.size() < 4) {
+		return horn;
+	}
+	cx /= float(gold.size());
+	cy /= float(gold.size());
+	float best = 0;
+	for (const auto& [x, y] : gold) {
+		const float dx = cx - x, dy = cy - y;
+		const float d2 = dx * dx + dy * dy;
+		if (d2 > best) {
+			best = d2;
+			horn.x  = x - frame->get_xleft() + 0.5f;
+			horn.y  = y - frame->get_yabove() + 0.5f;
+			horn.dx = 1.5f * dx;
+			horn.dy = 1.5f * dy;
+		}
+	}
+	return horn;
 }
 
 /*
  *  A dragon's head in a frame of its art: its mouth, in screen pixels from
  *  the hot spot, and whether its eyes are open.  A red dragon's eyes are
- *  the only green in the art (shut when it lies asleep); the mouth is a
- *  little below and in front of them, by the way the frame faces.  Asleep,
+ *  the only green in the art (shut when it lies asleep); the fangs lie
+ *  above the eye facing north and below it facing south.  Asleep,
  *  the mouth is found from its teeth: the leftmost white in the art (in
  *  its upper part, awake: the horns are white too).  A drake's (kind 2)
  *  is found from the white alone: its fangs facing north, its left eye
@@ -1097,6 +1256,13 @@ static const Dragon_head& Dragon_head_of(const ShapeID& id, int kind) {
 	auto       it  = cache.find(key);
 	if (it != cache.end()) {
 		return it->second;
+	}
+	// Reflected frames transpose the entire sprite, including the offset
+	// from the eye to the mouth. Use the same eye as on the original.
+	if (kind == 1 && (id.get_framenum() & 32)) {
+		Dragon_head h = Dragon_head_of(ShapeID(id.get_shapenum(), id.get_framenum() & ~32, id.get_shapefile()), kind);
+		std::swap(h.mx, h.my);
+		return cache.emplace(key, h).first->second;
 	}
 	Dragon_head          h;
 	Shape_frame*         frame = id.get_shape();
@@ -1135,8 +1301,8 @@ static const Dragon_head& Dragon_head_of(const ShapeID& id, int kind) {
 		}
 		if (eye_x >= 0) {
 			h.found = h.eyes = true;
-			h.mx             = eye_x - frame->get_xleft() + (south ? -3 : -10);
-			h.my             = eye_y - frame->get_yabove() + (south ? 10 : 7);
+			h.mx             = eye_x - frame->get_xleft() + (south ? -4 : 3);
+			h.my             = eye_y - frame->get_yabove() + (south ? 9 : -7);
 		} else if (white_x >= 0) {
 			h.found = true;
 			h.eyes  = kind == 2 && !asleep;
@@ -1164,21 +1330,76 @@ static const Dragon_head& Dragon_head_of(const ShapeID& id, int kind) {
  *  Roused to attack it flares, dying down over a second or two.
  */
 namespace {
+	constexpr unsigned int jet_feed_ms = 420;
+	constexpr unsigned int jet_fade_ms = 160;
 	struct Dragon_state {
 		Uint64 flare_ms = 0;    // When it last struck (0: never).
 		Uint64 seen_ms  = 0;
 		float  seed     = 0;
 		float  phase    = 0;    // Of its breath (radians).
+		Game_object_weak source;
+		Tile_coord       target{};
+		unsigned int     fired = 0;
+		int              travel_ms = 0;
 	};
+	std::map<const Actor*, Dragon_state> dragon_states;
 }    // namespace
+
+bool Game_render::note_dragon_breath(Game_object* source, const Tile_coord& dst, int travel_ms) {
+	const Actor* act = source->as_actor();
+	if (!act || Hd_object_table::get().dragon_kind(act->get_shapenum()) != 1
+		|| !Game_window::get_instance()->is_hd_lighting_on() || Light_frame::get().classic()
+		|| act->is_dead()) {
+		return false;
+	}
+	// Keep the missile's aim even if the victim moves or the dragon retargets.
+	auto& st     = dragon_states[act];
+	st.source    = source->weak_from_this();
+	st.target    = dst;
+	st.fired     = Game::get_ticks();
+	st.travel_ms = std::clamp(travel_ms, 100, 450);
+	st.flare_ms  = SDL_GetTicks();
+	return true;
+}
+
+static void Dragon_jet(const Dragon_state& st, unsigned int elapsed, Dragon_fire& d, std::vector<Point_light>& lights) {
+	int tx, ty;
+	Game_window::get_instance()->get_shape_location(st.target, tx, ty);
+	d.jet_dx = tx - c_tilesize / 2 + d.z - d.x;
+	d.jet_dy = ty - c_tilesize / 2 + d.z - d.y;
+	d.jet_z  = st.target.tz * 4.0f + Terrain::get().at_px(
+			(st.target.tx + 0.5f) * c_tilesize, (st.target.ty + 0.5f) * c_tilesize);
+	// Stop feeding the jet at the jaws first. The last of the fire
+	// continues out towards the impact and breaks up there.
+	// Sample the middle of each 12 fps animation frame, including the
+	// first one. Keep the attachment to the moving jaw at full game rate.
+	constexpr unsigned int fps = 12;
+	const float ms = (float(elapsed * fps / 1000) + 0.5f) * (1000.0f / fps);
+	d.age       = ms * 0.001f;
+	d.front     = std::min(1.0f, ms / st.travel_ms);
+	d.tail      = std::clamp((ms - jet_feed_ms) / (st.travel_ms + jet_fade_ms), 0.0f, 1.0f);
+	d.intensity = std::min(1.0f, ms / 55.0f) * (1.0f - d.tail * d.tail);
+	const Hd_light fire{3, 1.0f, 0.30f, 0.045f, 0.0f};
+	for (float t : {0.4f, 0.9f}) {
+		const float k = d.tail + t * (d.front - d.tail);
+		Point_light p = Light_for(fire, 3);
+		p.z = d.z + k * (d.jet_z - d.z);
+		p.x = d.x + k * d.jet_dx + p.z - d.z;
+		p.y = d.y + k * d.jet_dy + p.z - d.z;
+		p.r *= d.intensity;
+		p.g *= d.intensity;
+		p.b *= d.intensity;
+		lights.push_back(p);
+	}
+}
 
 static void Dragon_fire_of(const Actor* act, const Gbuf_stamp& box, int x, int y, std::vector<Point_light>& lights,
 						   Light_frame& frame_out) {
-	static std::map<const Actor*, Dragon_state> states;
-	const Uint64                                now = SDL_GetTicks();
+	auto&        states = dragon_states;
+	const Uint64 now    = SDL_GetTicks();
 	if (states.size() > 16) {    // (Ones not seen for a while: gone, or far off.)
 		for (auto it = states.begin(); it != states.end();) {
-			it = now - it->second.seen_ms > 10000 ? states.erase(it) : std::next(it);
+			it = now - std::max(it->second.seen_ms, it->second.flare_ms) > 10000 ? states.erase(it) : std::next(it);
 		}
 	}
 	Dragon_state& st = states[act];
@@ -1190,6 +1411,16 @@ static void Dragon_fire_of(const Actor* act, const Gbuf_stamp& box, int x, int y
 	st.seen_ms     = now;
 	const int  pose     = act->get_framenum() & 15;
 	const bool asleep   = pose == Actor::sleep_frame;
+	const unsigned int elapsed = Game::get_ticks() - st.fired;
+	if (st.travel_ms && (asleep || elapsed >= st.travel_ms + jet_feed_ms + jet_fade_ms || st.source.expired())) {
+		st.travel_ms = 0;
+	}
+	// An invisible dragon gives off no idle light or smoke. Its fire
+	// is still visible while it is actually breathing it.
+	const bool hidden = act->get_flag(Obj_flags::invisible);
+	if (hidden && !st.travel_ms) {
+		return;
+	}
 	const bool striking = pose >= Actor::raise1_frame && pose <= Actor::strike2_frame;
 	if (striking) {
 		st.flare_ms = now;
@@ -1198,13 +1429,33 @@ static void Dragon_fire_of(const Actor* act, const Gbuf_stamp& box, int x, int y
 	st.phase = std::fmod(st.phase + dt * (asleep ? 0.6f : 1.1f), 6.2832f);
 	float flare = striking ? 1.0f : st.flare_ms ? std::max(0.0f, 1.0f - float(now - st.flare_ms) / 1800.0f) : 0.0f;
 	flare       = flare * flare * (3.0f - 2.0f * flare);
-	const Dragon_head& head = Dragon_head_of(ShapeID(act->get_shapenum(), act->get_framenum(), act->get_shapefile()),
-											 Hd_object_table::get().dragon_kind(act->get_shapenum()));
+	const int kind = Hd_object_table::get().dragon_kind(act->get_shapenum());
+	const Dragon_head& head = Dragon_head_of(ShapeID(act->get_shapenum(), act->get_framenum(), act->get_shapefile()), kind);
 	// The mouth: over its own art (at the top of its box), so what rises
 	// from it isn't hidden behind its head.
 	const float z  = float(box.zb);
 	const float wx = float(x + (head.found ? head.mx : -20)) + z;
 	const float wy = float(y + (head.found ? head.my : -30)) + z;
+	const bool south = (act->get_framenum() & 16) != 0;
+	Dragon_fire d{wx, wy, z, flare, asleep ? -1.0f : south ? -0.6f : -0.95f, asleep ? 0.1f : south ? 0.8f : 0.3f,
+				  asleep, st.seed, st.phase};
+	if (kind == 1 && !asleep && !south) {
+		d.dx = 0.3f;
+		d.dy = -0.95f;
+	}
+	if (kind == 1 && (act->get_framenum() & 32)) {
+		std::swap(d.dx, d.dy);
+	}
+	if (st.travel_ms) {
+		Dragon_jet(st, elapsed, d, lights);
+		// Prefer active jets when more dragons than shader slots are near.
+		frame_out.dragons.insert(frame_out.dragons.begin(), d);
+	} else {
+		frame_out.dragons.push_back(d);
+	}
+	if (hidden) {
+		return;
+	}
 	// The ember light in the mouth: a dull glow, a blaze when it's roused.
 	// (Flicker 0.9 and over: embers drift up from it and the air over it
 	// shimmers; over 1.1 it throws sparks.)
@@ -1249,13 +1500,6 @@ static void Dragon_fire_of(const Actor* act, const Gbuf_stamp& box, int x, int y
 	b.z_min  = box.za - 1.0f;
 	b.z_max  = box.zb + 2.0f;
 	lights.push_back(b);
-	// Which way the snout points on the screen: lying asleep, to the left;
-	// facing south, down and to the left; else (north) to the left and a
-	// little down.
-	const bool south = (act->get_framenum() & 16) != 0;
-	Dragon_fire d{wx, wy, z, flare, asleep ? -1.0f : south ? -0.6f : -0.95f, asleep ? 0.1f : south ? 0.8f : 0.3f,
-				  asleep, st.seed, st.phase};
-	frame_out.dragons.push_back(d);
 }
 
 /*
@@ -1865,6 +2109,8 @@ namespace {
 		float  side = 1;
 		Uint64 seen = 0;
 		Uint64 next_breath = 0;    // When they next breathe out (in the cold).
+		int        mist_map = -1;
+		Mist_trail mist{};
 	};
 
 	std::map<const void*, Walk_track> walk_tracks;
@@ -1974,6 +2220,7 @@ namespace {
 	std::vector<Perch> perches;
 	// Trees and big bushes rooks might settle in: the top of each.
 	std::vector<Perch> roosts;
+#include "relief/rook-site.h"
 
 	// Things the other creatures keep to (from collect_lights): where (world
 	// pixels: the middle of the thing's top), its tile, and what it is.
@@ -1984,7 +2231,7 @@ namespace {
 			Rubbish,    // Flies over it (and bodies, troughs).
 			Coop,       // Hens about it (a coop, a haystack).
 			Music,      // An instrument with someone at it.
-			Door,       // A doorstep a cat lies by.
+			Door,       // A doorstep a cat rests by.
 			Stores      // Mice about it at night (sacks, barrels, crates, scraps).
 		};
 
@@ -1992,7 +2239,7 @@ namespace {
 		int   tx, ty;
 		Kind  kind;
 		// Coops: the spot in front, where the hens potter about from.
-		// Doors: the spot beside the doorway outside, where the cat lies (x,
+		// Doors: the spot beside the doorway outside, where the cat rests (x,
 		// y are the doorway's, where it goes in).  Stores: the spot beside
 		// it the mice come out to.
 		float spot_x = 0, spot_y = 0;
@@ -2001,7 +2248,7 @@ namespace {
 	std::vector<Haunt> haunts;
 
 	// Doorsteps found, by the door's tile: the doorway's outside, and the
-	// spot beside it where a cat lies.  (Found with the door shut, and
+	// spot beside it where a cat rests.  (Found with the door shut, and
 	// kept: opened, it's another door, swung round out of the wall, a tile
 	// or a few off.)
 	struct Doorstep {
@@ -2055,6 +2302,7 @@ namespace {
 		int    facing = 2;                // 0 north, 1 east, 2 south, 3 west.
 		bool   brown  = false;            // (A brown one, not green.)
 		bool   bold   = false;            // (Sits out by day too.)
+		Uint64 call_until = 0;            // Throat puff during an audible call.
 		Uint64 since = 0, until = 0, seen = 0;
 		uint32 seed  = 0;
 	};
@@ -2068,6 +2316,7 @@ namespace {
 	};
 
 	std::map<uint64_t, Frog_bank> frog_banks;
+	Uint64 next_frog_call = 0;    // Shared by visible frogs and the surrounding swamp.
 
 	// A fish jumping: where it comes up (world pixels), which way it leaps
 	// (0 north, 1 east, 2 south, 3 west), and when.
@@ -2094,7 +2343,8 @@ namespace {
 
 	// Someone at an instrument: since when, and when last seen there.
 	struct Player_state {
-		Uint64 since = 0, seen = 0;
+		Uint64 since = 0, seen = 0, next_tune = 0;
+		Game_object_weak instrument;
 	};
 
 	std::map<uint64_t, Player_state> players;
@@ -2103,6 +2353,7 @@ namespace {
 	// is (world pixels, z its height).  Birds are the game's bird (shape
 	// 716), gulls made white; bats the game's bat (493), at half size.
 	struct Ambient_creature {
+		int perch_x = 0, perch_y = 0, perch_z = -1;    // Projected roof perch, even in flight.
 		int  x = 0, y = 0, z = 0, frame = 0;
 		int  shape  = 716;
 		bool gull   = false;    // Made white.
@@ -2111,7 +2362,7 @@ namespace {
 		bool half   = false;    // Drawn half size.
 		bool ground = false;    // Low down: hidden by what's in front of it.
 		bool notes  = false;    // The music's notes (sprites.vga): lit by themselves.
-		bool speck  = false;    // Too small to cast a shadow (flies): lit as what's under it.
+		bool speck  = false;    // Flies have height but no shadow thickness.
 	};
 
 	std::vector<Ambient_creature> ambient_creatures;
@@ -2215,6 +2466,10 @@ namespace {
 		Actor*    party[9];
 		const int in_party = gwin->get_party(party, 1);
 		for (int i = 0; i < in_party; i++) {
+			// Detached companions have no map or usable tile.
+			if (party[i]->get_map() != gwin->get_map()) {
+				continue;
+			}
 			const Tile_coord t = party[i]->get_tile();
 			people.emplace_back(float(t.tx * c_tilesize + 4), float(t.ty * c_tilesize + 4));
 		}
@@ -2224,6 +2479,19 @@ namespace {
 	// Whether anyone's within r of a spot; if so, which way is away.
 	bool Near_someone(
 			const std::vector<std::pair<float, float>>& people, float x, float y, float r, float& fx, float& fy) {
+		// Birds, frogs and cats already know how to flee and return.
+		// A nearby strike scares them from farther away than a pedestrian.
+		Tile_coord source;
+		if (Relit_sounds::wildlife_quiet(&source)) {
+			const float dx = x - (source.tx + .5f) * c_tilesize;
+			const float dy = y - (source.ty + .5f) * c_tilesize;
+			const float d = std::hypot(dx, dy);
+			if (d < 10.f * c_tilesize) {
+				fx = d > .1f ? dx / d : 1.f;
+				fy = d > .1f ? dy / d : 0.f;
+				return true;
+			}
+		}
 		for (const auto& [px, py] : people) {
 			const float d = std::hypot(x - px, y - py);
 			if (d < r) {
@@ -2287,12 +2555,13 @@ static float Frozen_ground(Game_window* gwin) {
 }
 
 bool Game_render::is_ship_part(const Game_object* obj) const {
-	// Ships are barges whose pieces (hull, deck, rails, mast) are the ship
-	// shapes.
-	static const int ship_shapes[] = {791, 1017, 700, 680, 775, 199, 251, 405};
-	const int        shape         = obj->get_shapenum();
-	// (The same pieces in both games.)
-	return (GAME_BG || GAME_SI) && std::find(std::begin(ship_shapes), std::end(ship_shapes), shape) != std::end(ship_shapes);
+	// Keep the water and foam masks in sync with the vessel's visible
+	// parts. Loose anchors also occur on shore.
+	if (!GAME_BG && !GAME_SI) {
+		return false;
+	}
+	const auto part = relit::vehicle_profile(obj->get_shapenum(), obj->get_framenum(), GAME_SI);
+	return part >= relit::Relief::Mast && part <= relit::Relief::IceRaft && part != relit::Relief::Anchor;
 }
 
 void Game_render::note_impact(const Game_object* actor, int kind, const Game_object* from, bool heavy, int delay_ms) {
@@ -2305,21 +2574,29 @@ void Game_render::note_impact(const Game_object* actor, int kind, const Game_obj
 	// (Where it's struck: a little over halfway up; a body lands on the
 	// ground.)
 	const float z   = what == Impact::thud ? box.za + 0.5f : box.za + 0.55f * (box.zb - box.za);
-	int         dir = -1;
+	float hit_x = (box.xa + box.xb) * .5f;
+	float hit_y = (box.ya + box.yb) * .5f;
+	int   dir   = -1;
 	if (from && from != actor) {
-		// (Away from the one who struck it, in the world's ground plane.)
-		const Tile_coord a = from->get_tile();
-		const Tile_coord b = actor->get_tile();
-		const int        dx = (b.tx - a.tx + c_num_tiles + c_num_tiles / 2) % c_num_tiles - c_num_tiles / 2;
-		const int        dy = (b.ty - a.ty + c_num_tiles + c_num_tiles / 2) % c_num_tiles - c_num_tiles / 2;
+		// Use centres so a wide victim's anchor cannot reverse the blow.
+		const Tile_coord a = from->get_center_tile();
+		const Tile_coord b = actor->get_center_tile();
+		const int dx = Tile_coord::delta(a.tx, b.tx);
+		const int dy = Tile_coord::delta(a.ty, b.ty);
 		if (dx || dy) {
 			const float ang = std::atan2(float(dy), float(dx));
-			dir             = (int(std::lround(ang / (2.0f * 3.14159265f) * 16.0f)) + 16) % 16;
+			dir = (int(std::lround(ang / (2.0f * 3.14159265f) * 16.0f)) + 16) % 16;
+			// Start sparks on the struck side of the silhouette, keeping
+			// the spray travelling away from the attacker. Area magic stays centred.
+			if (what == Impact::glance || what == Impact::blood || what == Impact::bone) {
+				const float offset = .30f / std::max(std::abs(dx), std::abs(dy));
+				hit_x -= offset * dx * (box.xb - box.xa);
+				hit_y -= offset * dy * (box.yb - box.ya);
+			}
 		}
 	}
 	impact_records.push_back(
-			{(box.xa + box.xb) * 0.5f + view_world_x(), (box.ya + box.yb) * 0.5f + view_world_y(), z,
-			 SDL_GetTicks() + Uint64(std::max(delay_ms, 0)), what, heavy, dir});
+			{hit_x + view_world_x(), hit_y + view_world_y(), z, SDL_GetTicks() + Uint64(std::max(delay_ms, 0)), what, heavy, dir});
 	if (impact_records.size() > 16) {
 		impact_records.erase(impact_records.begin());
 	}
@@ -2364,7 +2641,7 @@ void Game_render::note_scorch(const Tile_coord& t, float radius) {
  *  How many trees stand within 'r' tiles of a tile (a forest's own trees,
  *  'Forest' in the lights table; not in a dungeon).
  */
-static int Trees_near(int tx, int ty, int r) {
+static int Trees_near(int tx, int ty, int r, Game_object_vector* trees = nullptr) {
 	Game_map*        map   = Game_window::get_instance()->get_map();
 	Hd_object_table& table = Hd_object_table::get();
 	int              n     = 0;
@@ -2384,6 +2661,9 @@ static int Trees_near(int tx, int ty, int r) {
 				const int        dy = (t.ty - ty + c_num_tiles + c_num_tiles / 2) % c_num_tiles - c_num_tiles / 2;
 				if (dx * dx + dy * dy <= r * r && table.material(obj->get_shapenum(), obj->get_framenum()) == Gbuf::Forest) {
 					n++;
+					if (trees) {
+						trees->push_back(obj);
+					}
 				}
 			}
 		}
@@ -2391,6 +2671,37 @@ static int Trees_near(int tx, int ty, int r) {
 	return n;
 }
 
+// Use the same eight-tile neighbourhood as the forest rooks. The clock
+// also runs in classic mode, where the lighting frame can stay at noon.
+static void Forest_sounds(Game_window* gw, Uint32 now, const Light_frame& light) {
+	static Uint32 checked = 0;
+	if (now - checked < 500) {
+		return;
+	}
+	checked = now;
+	Game_object_vector trees;
+	if (Relit_sounds::supported_game() && gw->get_main_actor()
+		&& !gw->is_in_dungeon() && !gw->get_moving_barge() && !Relit_sounds::skara_brae_playing()) {
+		const Tile_coord t = gw->get_main_actor()->get_tile();
+		Trees_near(t.tx, t.ty, 8, &trees);
+		// The engine's generic roof test also counts solid evergreen crowns.
+		if (gw->is_main_actor_inside()) {
+			const Tile_coord roof(t.tx, t.ty, t.tz + 4);
+			if (std::none_of(trees.begin(), trees.end(), [&](const Game_object* tree) { return tree->blocks(roof); })) {
+				trees.clear();
+			}
+		}
+	}
+	if (trees.empty()) {
+		Relit_sounds::tree_sounds(nullptr, false, false);
+		return;
+	}
+	const bool fair = light.rain < .3f && light.snow_cover <= .3f;
+	const Tile_coord perch = trees[Hash32(now) % trees.size()]->get_tile();
+	Relit_sounds::tree_sounds(&perch, trees.size() >= 5, fair);
+}
+
+#include "relief/rook-habitats.h"
 static std::vector<Flock> Find_flocks(bool dungeon, Uint64 now) {
 	std::vector<Flock> flocks;
 	const Light_frame& frame_out = Light_frame::get();
@@ -2437,6 +2748,11 @@ static std::vector<Flock> Find_flocks(bool dungeon, Uint64 now) {
 		st.seen  = now;
 		if (kind == 5) {    // (A rook: in the top of its tree, or not about.)
 			if (!st.roosts && roost) {
+				Perch fitted = *roost;
+				if (roost->obj && !roost->palm && !fit_rook(roost->obj, false, fitted)) {
+					return;
+				}
+				roost         = &fitted;
 				st.roosts  = true;
 				st.roost_x = roost->x;
 				st.roost_y = roost->y;
@@ -2452,7 +2768,7 @@ static std::vector<Flock> Find_flocks(bool dungeon, Uint64 now) {
 			}
 			x = st.roost_x;
 			y = st.roost_y;
-			z = st.roost_z - 1.0f;
+			z = st.roost_z - (st.parrot ? 1.f : 0.f);
 		}
 		auto fly = [&](float fx, float fy, Uint64 away) {
 			const float a = std::atan2(fy, fx) + (float(Hash32(h + uint32(now)) % 1000) / 1000.0f - 0.5f);
@@ -2461,6 +2777,29 @@ static std::vector<Flock> Find_flocks(bool dungeon, Uint64 now) {
 			st.until      = now + away;
 			st.flee_x     = std::cos(a);
 			st.flee_y     = std::sin(a);
+			// One flutter for a nearby flock taking off, even when several
+			// perches empty together. Circling gulls and bats never call fly.
+			static Uint64 last_flutter = 0, last_cry = 0;
+			const bool flutter = !last_flutter || now - last_flutter >= 900;
+			// A different bird may have triggered the wings just before a
+			// parrot took off. Give the flock one independent call.
+			const bool cry = kind == 5 && st.parrot && (!last_cry || now - last_cry >= 1500);
+			if ((flutter || cry) && Relit_sounds::supported_game()
+				&& !gwin->is_main_actor_inside() && !dungeon) {
+				const Tile_coord at = gwin->get_main_actor()->get_tile();
+				const float dist = std::hypot(x / c_tilesize - at.tx, y / c_tilesize - at.ty);
+				if (dist < 15.f) {
+					const float gain = std::min(1.f, (15.f - dist) / 11.f);
+					if (flutter) {
+						Relit_sounds::play("bird_flutter", int((count > 1 ? 84.f : 64.f) * gain));
+						last_flutter = now;
+					}
+					if (cry && !Relit_sounds::nighttime()) {
+						Relit_sounds::play("parrot_cry", int(56.f * gain));
+						last_cry = now;
+					}
+				}
+			}
 		};
 		float fx;
 		float fy;
@@ -2732,7 +3071,8 @@ static std::vector<Flock> Find_flocks(bool dungeon, Uint64 now) {
 						const uint64_t rkey = (uint64_t(5) << 48) | (uint64_t(i) << 46) | key;
 						const auto     have = flock_states.find(rkey);
 						const Perch*   tree = nullptr;
-						if (have == flock_states.end() || !have->second.roosts) {
+						const bool active   = have != flock_states.end() && have->second.roosts && now - have->second.seen <= 10000;
+						if (!active) {
 							float best = 120.0f * 120.0f;
 							for (const Perch& p : roosts) {
 								const float d = (p.x - sx) * (p.x - sx) + (p.y - sy) * (p.y - sy);
@@ -2751,7 +3091,7 @@ static std::vector<Flock> Find_flocks(bool dungeon, Uint64 now) {
 								continue;
 							}
 						}
-						const Flock_state* st = have != flock_states.end() && have->second.roosts ? &have->second : nullptr;
+						const Flock_state* st = active ? &have->second : nullptr;
 						if (i >= 1 + int(h % 2) && !(st ? st->parrot : tree->palm)) {
 							continue;
 						}
@@ -2761,6 +3101,9 @@ static std::vector<Flock> Find_flocks(bool dungeon, Uint64 now) {
 				}
 			}
 		}
+		rook_habitats(now, tx0, ty0, tw, th, G, rook_trees, flocks, add, flat_at, floor_div, [&](float, float) {
+			return frame_out.rain;
+		});
 	}
 	// (Forget flocks long out of sight.)
 	for (auto it = flock_states.begin(); it != flock_states.end();) {
@@ -2826,7 +3169,8 @@ static const Creature_pixels* Frog_pixels(int frame);
 
 // Where a creature's drawn on the screen (its feet).
 static void Creature_screen(const Ambient_creature& c, int view_px, int view_py, int& sx, int& sy) {
-	const int lift = Terrain::get().raised() ? int(std::lround(Terrain::get().at_px(float(c.x), float(c.y)))) : 0;
+	const int lift
+			= (!c.rook || c.parrot) && Terrain::get().raised() ? int(std::lround(Terrain::get().at_px(float(c.x), float(c.y)))) : 0;
 	sx             = c.x - c.z - lift - view_px;
 	sy             = c.y - c.z - lift - view_py;
 }
@@ -2838,7 +3182,11 @@ static void Paint_creature(Image_buffer8* ib, const Ambient_creature& c, const C
  *  made half the size (bats), each pixel of that the first of the four it
  *  covers that's drawn.
  */
+#include "relief/rook-art.h"
 static const Creature_pixels* Pixels_of(const Ambient_creature& c) {
+	if (c.rook && !c.parrot && (c.frame == 1 || c.frame == 13)) {
+		return sitting_rook(c.frame == 1);
+	}
 	if (c.shape == Frog_shape) {
 		return Frog_pixels(c.frame);
 	}
@@ -2865,6 +3213,12 @@ static const Creature_pixels* Pixels_of(const Ambient_creature& c) {
 	px.h                       = (h + k - 1) / k;
 	px.xleft                   = fr->get_xleft() / k;
 	px.yabove                  = fr->get_yabove() / k;
+	if (c.shape == 495 && !c.notes) {
+		// Cat frames are anchored at the corner of a multi-tile actor.
+		// Wildlife positions track the centre of the paws, even on turns.
+		px.xleft  = px.w / 2;
+		px.yabove = px.h / 2 + 2;
+	}
 	px.pix.assign(size_t(px.w) * px.h, 255);
 	for (int j = 0; j < h; j++) {
 		for (int i = 0; i < w; i++) {
@@ -3148,6 +3502,12 @@ static void Frog_poses(Uint64 now, bool dungeon) {
 	const bool   dusk  = lf.hour > lf.sunset() - 1.5f || lf.hour < lf.sunrise() + 1.0f;
 	const bool   night = lf.hour > lf.sunset() || lf.hour < lf.sunrise();
 	const bool   rainy = lf.rain > 0.2f;
+	// One caller at a time across the whole bank, even in a crowded pond.
+	static uint32 last_caller = 0;
+	Frog* caller = nullptr;
+	Tile_coord source;
+	int distance = 0;
+	const Tile_coord listener = gwin->get_main_actor()->get_tile();
 	const std::vector<std::pair<float, float>> people = People_about();
 	auto         floor_div = [](int a, int b) {
         return a >= 0 ? a / b : -((-a + b - 1) / b);
@@ -3263,8 +3623,19 @@ static void Frog_poses(Uint64 now, bool dungeon) {
 			const float t     = air ? std::clamp(u / (f.mode == 1 ? 0.35f : f.mode == 2 ? 0.45f : 0.5f), 0.0f, 1.0f) : 0.0f;
 			const float z     = air ? (f.mode == 1 ? 2.5f : 5.0f) * std::sin(3.1416f * t) : 0.0f;
 			const float hs    = Unit(f.seed);
-			const bool  croak = !air && night && std::fmod(time * 0.11f + hs * 7.0f, 1.0f) < 0.25f
-							   && std::sin(time * 9.0f + hs * 40.0f) > 0.0f;
+			if (!air && now >= next_frog_call && !gwin->is_main_actor_inside()) {
+				Tile_coord bank_tile(int(std::floor(f.x / c_tilesize)), int(std::floor(f.y / c_tilesize)), 0);
+				bank_tile.fixme();
+				const int range = listener.distance(bank_tile);
+				if (range <= 9 && (!caller || caller->seed == last_caller || (f.seed != last_caller && range < distance))) {
+					caller   = &f;
+					source   = bank_tile;
+					distance = range;
+				}
+			}
+			const bool  croak = !air && (now < f.call_until
+					|| (night && std::fmod(time * 0.11f + hs * 7.0f, 1.0f) < 0.25f
+						&& std::sin(time * 9.0f + hs * 40.0f) > 0.0f));
 			const int   pose  = air ? 2 : croak ? 1 : 0;
 			Ambient_creature c = Creature(Frog_shape, f.x, f.y, z, (f.brown ? 12 : 0) + f.facing * 3 + pose);
 			c.ground           = true;
@@ -3272,9 +3643,59 @@ static void Frog_poses(Uint64 now, bool dungeon) {
 			drawn++;
 		}
 	}
+	if (caller) {
+		if (Relit_sounds::frog_ribbit(source, distance)) {
+			caller->call_until = now + 340;
+			last_caller = caller->seed;
+		}
+		next_frog_call = now + (dusk || rainy ? 6000 : 11000) + Hash32(caller->seed + uint32(now)) % 6000;
+	}
 	for (auto it = frogs.begin(); it != frogs.end();) {
 		it = now - it->second.seen > 120000 ? frogs.erase(it) : std::next(it);
 	}
+}
+
+// A frog hidden in the reeds can answer even when no bank frog is visible.
+// Check after the bank frogs so their animated calls always have priority.
+static void Swamp_sounds(Game_window* gw, Uint64 now, const Light_frame& light) {
+	static Uint64 checked = 0;
+	if (now < next_frog_call || now - checked < 500) {
+		return;
+	}
+	checked = now;
+	if (!Relit_sounds::supported_game() || gw->is_in_dungeon() || gw->is_main_actor_inside()
+		|| gw->get_moving_barge() || light.insects < 0.2f || light.snow_cover >= 0.15f) {
+		return;
+	}
+	const Tile_coord listener = gw->get_main_actor()->get_tile();
+	Tile_coord source;
+	int wet = 0;
+	uint32 best = 0;
+	for (int dy = -6; dy <= 6; ++dy) {
+		for (int dx = -6; dx <= 6; ++dx) {
+			const int x = listener.tx + dx, y = listener.ty + dy;
+			if (Flat_kind(x, y) == Gbuf::Swamp) {
+				const uint32 score = Hash_tile(x, y, uint32(now));
+				if (++wet == 1 || score > best) {
+					source = Tile_coord(x, y, 0);
+					best = score;
+				}
+			}
+		}
+	}
+	if (wet < 3) {    // Ignore isolated muddy tiles.
+		return;
+	}
+	source.fixme();
+	const int distance = listener.distance(source);
+	if (distance > 6) {
+		return;
+	}
+	// Keep the background call softer than a frog right beside the Avatar.
+	Relit_sounds::frog_ribbit(source, distance + 3);
+	const float hour = light.enabled ? light.hour : float(gw->get_clock()->get_hour());
+	const bool active = light.rain > 0.2f || hour > light.sunset() - 1.5f || hour < light.sunrise() + 1.f;
+	next_frog_call = now + (active ? 6000 : 11000) + Hash32(best) % 6000;
 }
 
 /*
@@ -3297,9 +3718,11 @@ static void Fly_poses(Uint64 now, bool dungeon) {
 			const uint32     h  = Hash_tile(p.tx, p.ty, 0xf1e5u + uint32(j));
 			const float      hj = Unit(h);
 			const float      hk = Unit(Hash32(h));
-			Ambient_creature c  = Creature(
-                    517, p.x + 3.0f * std::sin(time * (1.3f + hk) + hj * 20.0f), p.y + 2.5f * std::cos(time * (1.1f + hj) + hk * 20.0f),
-                    p.z + 3.0f + 2.0f * std::sin(time * 2.1f + hj * 9.0f), (h & 1 ? 16 : 0) + int(time * 9.0f + hj * 3.0f) % 3);
+			// The supporting object's top already includes terrain elevation.
+			const float x = p.x + 3.f * std::sin(time * (1.3f + hk) + hj * 20.f);
+			const float y = p.y + 2.5f * std::cos(time * (1.1f + hj) + hk * 20.f);
+			const float z = p.z + 6.f + 2.5f * std::sin(time * 2.1f + hj * 9.f);
+			Ambient_creature c = Creature(517, x, y, z - Terrain::get().at_px(x, y), (h & 1 ? 16 : 0) + int(time * 9.f + hj * 3.f) % 3);
 			c.ground = true;
 			c.speck  = true;
 			ambient_creatures.push_back(c);
@@ -3309,7 +3732,7 @@ static void Fly_poses(Uint64 now, bool dungeon) {
 
 /*
  *  Hens round coops and haystacks, pottering about and pecking by day and
- *  going in for the night; cats by doorsteps, lying in the sun by day and
+ *  going in for the night; cats by doorsteps, resting by day and
  *  prowling about at night.  Both go in out of the rain, run off from
  *  anyone coming near and come back once they've gone.  And mice by the
  *  stores (sacks, barrels, crates, scraps of food), indoors or out: they
@@ -3435,7 +3858,7 @@ static void Critter_poses(Uint64 now) {
 				}
 			}
 			switch (c.mode) {
-			case 0:    // Resting (pecking, lying, sitting).
+			case 0:    // Resting (pecking, sitting).
 				if (!out) {    // (In for the night, out of the rain: by way of its spot.)
 					if (std::hypot(c.x - c.home_x, c.y - c.home_y) <= 6.0f) {
 						go(c, c.in_x, c.in_y, 1);
@@ -3474,9 +3897,7 @@ static void Critter_poses(Uint64 now) {
 					c.mode  = 3;
 					c.until = now + (mouse ? 15000 + Hash32(c.seed + uint32(now)) % 25000 : 15000);
 				} else {
-					// There: a while pecking (hens), lying in the sun (cats by
-					// day), sitting (cats at night, or after running off), or
-					// sniffing about (mice).
+					// There: a while pecking (hens), resting (cats), or sniffing about (mice).
 					c.until = now + (mouse  ? 1000 + c.seed % 3000
 									 : !cat ? 2000 + c.seed % 4000
 									 : day && c.mode == 1 ? 20000 + c.seed % 30000
@@ -3498,9 +3919,8 @@ static void Critter_poses(Uint64 now) {
 			if (c.mode == 3) {
 				continue;
 			}
-			// Hens peck, walk, and flap running off; cats lie down (or sit
-			// at night), walk and run; mice sit up and crouch sniffing, and
-			// scurry.
+			// Hens peck, walk, and flap running off; cats rest, walk and
+			// run; mice sit up and crouch sniffing, and scurry.
 			const float hs    = Unit(c.seed);
 			float       z     = 0.0f;
 			int         frame = 0;
@@ -3508,9 +3928,13 @@ static void Critter_poses(Uint64 now) {
 				frame = c.mode == 0 ? (std::sin(time * 3.1f + hs * 20.0f) > 0.3f ? 3 : 0)
 									: 1 + (int(time * (c.mode == 2 ? 18.0f : 12.0f) + hs * 2.0f) & 1);
 			} else if (cat) {
-				// (Lying in the sun on its spot; elsewhere, sitting.)
-				const bool home = std::hypot(c.x - c.home_x, c.y - c.home_y) < 6.0f;
-				frame = c.mode == 0 ? (day && home ? 13 : 0) : 1 + (int(time * (c.mode == 2 ? 12.0f : 5.0f) + hs * 2.0f) & 1);
+				// Use the upright idle frame, facing along the wall away
+				// from the doorway. Restore it after coming home, too.
+				if (c.mode != 0) {
+					frame = 1 + (int(time * (c.mode == 2 ? 12.0f : 5.0f) + hs * 2.0f) & 1);
+				} else if (std::hypot(c.x - c.home_x, c.y - c.home_y) < 6.0f) {
+					c.facing = Facing_of(c.home_x - c.in_x, c.home_y - c.in_y);
+				}
 			} else if (c.mode == 0) {
 				frame = std::sin(time * 2.3f + hs * 20.0f) > 0.2f ? 13 : 0;
 			} else if (c.mode == 2) {
@@ -3544,16 +3968,30 @@ static void Music_notes(Uint64 now) {
 		Player_state& st = players[(uint64_t(uint32(p.tx)) << 24) | uint32(p.ty)];
 		if (st.seen == 0 || now - st.seen > 1500) {
 			st.since = now;
+			st.next_tune = now + 2000;
 		}
 		st.seen            = now;
 		const uint32 h     = Hash_tile(p.tx, p.ty, 0x5017u);
 		const float  tune  = 20.0f + 10.0f * Unit(h);    // A tune and a rest, 13 s of it playing.
 		const float  phase = 50.0f * Unit(Hash32(h));
 		const float  start = float(st.since) / 1000.0f + 2.0f;
+		const bool local = Relit_sounds::supported_game() && Audio::get_ptr() && Audio::get_ptr()->are_effects_enabled();
+		if (local) {
+			const auto source = st.instrument.lock();
+			const bool due = now >= st.next_tune;
+			if (!source || !Relit_sounds::musician_playing(source.get(), due)) {
+				if (due) {
+					st.next_tune = now + 1000;
+				}
+				continue;
+			}
+			// Leave a rest after the actual last note, even for the longer harpsichord tune.
+			st.next_tune = now + 9000 + h % 8000;
+		}
 		for (int i = 0; i < 5; i++) {
 			const float slot = std::floor(time / gap) - float(i);
 			const float born = slot * gap;
-			if (born < start || std::fmod(born + phase, tune) > 13.0f) {
+			if (born < start || (!local && std::fmod(born + phase, tune) > 13.0f)) {
 				continue;
 			}
 			// (Rising straight up the screen: as far east as up.)
@@ -3598,7 +4036,11 @@ void Game_window::update_wildlife(Uint32 now) {
 	Tree_layer& trees = Tree_layer::get();
 	trees.begin_riders();
 	const Light_frame& lf = Light_frame::get();
+	Forest_sounds(this, now, lf);
 	if (!main_actor || !lf.enabled || !lf.on(Light_frame::Fx_wildlife)) {
+		if (main_actor && !lf.enabled && lf.on(Light_frame::Fx_wildlife)) {
+			Swamp_sounds(this, now, lf);
+		}
 		fish_jumps.clear();
 		trees.end_riders();
 		return;
@@ -3659,6 +4101,7 @@ void Game_window::update_wildlife(Uint32 now) {
 			float        by;
 			float        bz;
 			int          frame;
+			int          perch_x = 0, perch_y = 0;
 			bool         sits  = false;
 			float        close = 0.0f;    // (1 on its perch; 0 well off it.)
 			if (f.kind == 4) {
@@ -3668,7 +4111,8 @@ void Game_window::update_wildlife(Uint32 now) {
 				float ny;
 				Bat_at(f, hj, hk, time, bx, by);
 				Bat_at(f, hj, hk, time + 0.05f, nx, ny);
-				bz            = f.z + 4.0f * std::sin(time * 1.9f + hj * 7.0f);
+				const float bob = 4.f * std::sin(time * 1.9f + hj * 7.f);
+				bz = f.z;
 				const float u = f.mode == 1 ? std::max(f.time - hj * 0.4f, 0.0f) : f.mode == 2 ? std::max(2.5f - f.time - hj * 0.4f, 0.0f) : 0.0f;
 				if (u > 0.0f) {
 					const float d = 14.0f * u + 7.0f * u * u;
@@ -3678,6 +4122,9 @@ void Game_window::update_wildlife(Uint32 now) {
 					nx = bx + (f.mode == 1 ? f.flee_x : -f.flee_x);
 					ny = by + (f.mode == 1 ? f.flee_y : -f.flee_y);
 				}
+				// The haunt is on the original flat top. Account for the
+				// actual ridge under the flight path, including nearby roofs.
+				bz = lf.roof_lighting.flight_height(bx, by, bz) + bob - Terrain::get().at_px(bx, by);
 				bat(bx, by, bz, Bat_frame(bx, by, nx, ny, time, hj));
 				continue;
 			}
@@ -3694,6 +4141,14 @@ void Game_window::update_wildlife(Uint32 now) {
 			} else {
 				float hx = f.x + (hj - 0.5f) * 2.0f * (f.kind == 0 ? f.radius : 4.0f);
 				float hy = f.y + (hk - 0.5f) * 2.0f * (f.kind == 0 ? f.radius : 4.0f);
+				if (f.kind == 5 && !f.parrot) {
+					hx = f.x;
+					hy = f.y;
+				}
+				if (f.kind == 1) {
+					perch_x = int(hx) - int(f.z);
+					perch_y = int(hy) - int(f.z);
+				}
 				if (f.kind == 0) {    // (Pottering about.)
 					hx += 2.5f * std::sin(time * 0.21f + hj * 20.0f);
 					hy += 2.5f * std::cos(time * 0.17f + hk * 20.0f);
@@ -3719,6 +4174,11 @@ void Game_window::update_wildlife(Uint32 now) {
 				}
 			}
 			Ambient_creature c = Creature(716, bx, by, bz, frame);
+			if (f.kind == 1 && bz - f.z < Roof_lighting::flight_fade) {
+				c.perch_x = perch_x;
+				c.perch_y = perch_y;
+				c.perch_z = int(f.z);
+			}
 			c.gull             = f.kind == 2;
 			c.rook             = f.kind == 5;
 			c.parrot           = f.parrot;
@@ -3754,6 +4214,7 @@ void Game_window::update_wildlife(Uint32 now) {
 	}
 	Fly_poses(now, in_dungeon != 0);
 	Frog_poses(now, in_dungeon != 0);
+	Swamp_sounds(this, now, lf);
 	Critter_poses(now);
 	Music_notes(now);
 	mark();    // Where they are.
@@ -3789,8 +4250,11 @@ void Dev_print_birds() {
 	std::cout << std::endl;
 	for (const auto& [key, st] : flock_states) {
 		if ((key >> 48) == 5) {
-			std::cout << "[dev]   " << (st.parrot ? "parrot" : "rook") << " mode " << st.mode << (st.roosts ? " in a tree at " : " no tree")
-					  << (st.roosts ? std::to_string(int(st.roost_x) / c_tilesize) + " " + std::to_string(int(st.roost_y) / c_tilesize) : "")
+			std::cout << "[dev]   " << (st.parrot ? "parrot" : "rook") << " mode " << st.mode
+					  << (st.roosts ? (st.roost_tree ? " in a tree at " : " at site ") : " no perch")
+					  << (st.roosts ? std::to_string(int(st.roost_x) / c_tilesize) + " "
+											  + std::to_string(int(st.roost_y) / c_tilesize)
+									: "")
 					  << std::endl;
 		}
 	}
@@ -3881,8 +4345,8 @@ void Dev_frog_leap(int tx, int ty) {
 /*
  *  Paint the creatures (as things in the world, recorded for the lighting
  *  as little boxes where they are, so they're lit and cast shadows; the
- *  music's notes as lit by themselves; flies not recorded, so they're lit
- *  as what's under them and cast no shadow).  Those on the ground are hidden
+ *  music's notes as lit by themselves; flies as airborne specks with
+ *  no thickness). Those on the ground are hidden
  *  behind what's in front of them: where the G-buffer has a surface further
  *  along the pixel's ray, towards the eye, than theirs.  (They're drawn
  *  upright, as people are: each pixel stands in a plane across their feet,
@@ -4013,6 +4477,9 @@ static void Paint_creature(Image_buffer8* ib, const Ambient_creature& c, const C
 	const Gbuf_stamp prev = ib->set_gstamp(c.notes ? Gbuf_stamp::constant(Gbuf::unlit_pixel) : s);
 	// (A parrot's black line runs a pixel outside its art.)
 	const int  edge = c.parrot ? 1 : 0;
+	const bool blackbird = c.rook && !c.parrot;
+	const bool folded    = blackbird && (c.frame == 1 || c.frame == 13);
+	const int  depth     = blackbird ? relit::rook_depth(c.z) : 0;
 	const auto art  = [&](int i, int j) -> unsigned char {
 		return i < 0 || j < 0 || i >= px->w || j >= px->h ? 255 : px->pix[size_t(j) * px->w + i];
 	};
@@ -4035,8 +4502,27 @@ static void Paint_creature(Image_buffer8* ib, const Ambient_creature& c, const C
 			if (c.ground && gbits && int(gbits[y * pitch + x] & 0xff) > c.z + land + std::max(sy - y, 0) + 1) {
 				continue;
 			}
-			const unsigned char colour = line ? 0 : c.gull ? gull[v] : c.parrot ? parrot[v] : c.rook ? rook[v] : c.shape == 509 ? silver[v] : v;
-			if (c.speck) {
+			const unsigned char colour = line             ? 0
+										 : c.gull         ? gull[v]
+										 : c.parrot       ? parrot[v]
+										 : c.rook         ? (folded ? v : rook[v])
+										 : c.shape == 509 ? silver[v]
+														  : v;
+			if (blackbird && gbits) {
+				const int z = depth + std::clamp(sy - y, 0, 2);
+				ib->put_ground8(
+						colour, x, y, Gbuf::pack(z, depth, Gbuf::Actor | Gbuf::Bare | Gbuf::Face_top, Gbuf::Person),
+						Gbuf::pack_normal(0, 0, 1));
+			} else if ((c.speck || c.shape == 493) && gbits) {
+				// Keep the full flight height, including fractions of a
+				// four-pixel lift. A speck must not inherit the floor's Z.
+				const int z = c.z + land;
+				if (c.speck && int(gbits[y * pitch + x] & 255) > z) {
+					continue;
+				}
+				const int front = z + (c.speck ? 0 : std::clamp(sy - y, 0, 3));
+				ib->put_ground8(colour, x, y, Gbuf::pack(front, z, Gbuf::Actor, Gbuf::Person), Gbuf::up_normal);
+			} else if (c.speck) {
 				bits[y * pitch + x] = colour;
 			} else {
 				ib->put_pixel8(colour, x, y);
@@ -4096,18 +4582,24 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 	Light_frame& frame_out = Light_frame::get();
 	frame_out.fountains.clear();
 	frame_out.motes.clear();
+	frame_out.effect_stamps.clear();
 	frame_out.leaves.clear();
 	frame_out.smokes.clear();
 	frame_out.breaths.clear();
 	frame_out.wisps.clear();
+	rook_sites.clear();
 	frame_out.walkers.clear();
+	frame_out.mist_trails.clear();
 	frame_out.wakes.clear();
 	frame_out.dragons.clear();
 	frame_out.footprints.clear();
 	frame_out.impacts.clear();
 	frame_out.carpets.clear();
+	frame_out.roof_lighting.clear();
 	frame_out.gold = 0;
 	Game_window* gwin = Game_window::get_instance();
+	frame_out.roof_lighting.world_x = gwin->get_view_px();
+	frame_out.roof_lighting.world_y = gwin->get_view_py();
 	Main_actor*  av   = gwin->get_main_actor();
 	if (!av) {
 		return;
@@ -4120,13 +4612,40 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
         gwin->get_shape_location(obj, x, y);
         const Gbuf_stamp box = Object_stamp(obj, x, y);
         Point_light      l   = Light_for(kind, brightness);
+        // Follow the animated orb's hot spot, just as the creature depth map does.
+        if (GAME_BG && !forward && obj->get_shapenum() == 534 && !frame_out.classic()) {
+            const auto* art = obj->get_shape();
+            if (art && art->get_width() >= 2 && !obj->get_flag(Obj_flags::invisible)) {
+                const int w = art->get_width(), h = art->get_height();
+                const int left = art->get_xleft(), above = art->get_yabove();
+                l.z = box.za + relit::wisp_height(w, h, left, above);
+                l.x = x - left + .5f * w + l.z;
+                l.y = y - above + .5f * h + l.z;
+                l.half_x = .5f * w;
+                l.half_y = .5f * h;
+                l.z_min = l.z - .5f * h;
+                l.z_max = l.z + .5f * h;
+                // The blue actor's sprite supplies the core. Keep its shell
+                // and glint centred on the same bobbing hot spot.
+                const float radius = std::min(4.f, .5f * std::min(w, h));
+                frame_out.wisps.push_back({l.x, l.y, l.z, -radius});
+                lights.push_back(l);
+                return;
+            }
+        }
         l.x                  = (box.xa + box.xb) * 0.5f + (forward ? 0.6f * (box.xb - box.xa) : 0.0f);
         l.y                  = (box.ya + box.yb) * 0.5f + (forward ? 0.6f * (box.yb - box.ya) : 0.0f);
         l.z                  = box.za + height * (box.zb - box.za) + 1.0f;
-        // A tall, thin light (a candlestick, a torch on a stand) is often
-        // drawn much taller than the game's box for it: the light's at the
-        // flame, at the tip of the sprite, up and to the left.
-        if (box.glow_min_e > -(1 << 19)) {
+        // A placed fixture uses the same luminous pixels as its cached
+        // surface. Equipment carried by an actor retains its forward offset.
+        const relit::CreatureDepth* fixture = nullptr;
+        if (!forward && (GAME_BG || GAME_SI) && !frame_out.classic()
+            && relit::furniture_profile(obj->get_shapenum(), obj->get_framenum(), GAME_SI) == relit::Relief::Fixture) {
+            fixture = relit::ground_map(obj, box);
+        }
+        if (fixture && fixture->light_z > 0) {
+            l.z = box.za + fixture->light_z;
+        } else if (box.glow_min_e > -(1 << 19)) {
             if (const Shape_frame* fr = obj->get_shape()) {
                 l.z = std::max(l.z, box.za - 3.0f + 0.5f * float(fr->get_xleft() + fr->get_yabove()) - 2.0f);
             }
@@ -4158,6 +4677,16 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
         l.half_y             = 0.5f * (box.yb - box.ya) + 1.0f;
         l.z_min              = box.za - 1.0f;
         l.z_max              = std::max(box.zb + 2.0f, l.z + 1.0f);
+        if (fixture && fixture->light_z > 0) {
+            // Apply the ceiling limit before projecting back from the flame.
+            // Keep the entire fixture inside its own shadow exclusion box.
+            const float dx = x + fixture->light_x + l.z - l.x;
+            const float dy = y + fixture->light_y + l.z - l.y;
+            l.x += dx;
+            l.y += dy;
+            l.half_x += std::abs(dx);
+            l.half_y += std::abs(dy);
+        }
         // A light on a wall is drawn on the wall, and lights both sides of it
         // in the game, as it did without shadows: the wall's a tile thick,
         // and which side it's on is the map's business, not the player's.
@@ -4189,7 +4718,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 	std::vector<const Game_object*>  roofs;    // For drips after rain.
 	std::vector<const Game_object*>  roof_tops;    // For birds to sit on.
 	std::vector<const Game_object*>  roost_objs;   // For rooks to settle in.
-	std::vector<std::pair<const Game_object*, Haunt::Kind>> haunt_objs;    // For the other creatures.
+	std::vector<std::pair<Game_object*, Haunt::Kind>> haunt_objs;    // For the other creatures.
 	std::vector<std::pair<float, Leaf_fall>> leaf_trees;    // By distance from the middle.
 	std::vector<std::pair<float, Smoke_source>> smokes;      // Likewise.
 	std::vector<std::pair<float, Breath>>       breaths;     // Likewise.
@@ -4206,6 +4735,23 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 	const float chill   = std::clamp((6.0f - temp) / 8.0f, 0.0f, 1.0f);
 	const float mid_x = gwin->get_width() * 0.5f;
 	const float mid_y = gwin->get_height() * 0.5f;
+	const bool pitch_roofs = !frame_out.classic() && !dungeon;
+	if (pitch_roofs) {
+		const int vx = gwin->get_view_px();
+		const int vy = gwin->get_view_py();
+		for (const auto& c : ambient_creatures) {
+			if (c.perch_z < 0) {
+				continue;
+			}
+			if (const Creature_pixels* px = Pixels_of(c)) {
+				int sx, sy;
+				Creature_screen(c, vx, vy, sx, sy);
+				frame_out.roof_lighting.birds.push_back({
+						c.perch_x - vx, c.perch_y - vy, c.perch_z, c.z - c.perch_z,
+						sx - px->xleft, sy - px->yabove, px->w, px->h, px->pix.data()});
+			}
+		}
+	}
 	// One pool of spill light per eight tiles across. Anchor the groups
 	// to the world so scrolling never repositions them.
 	struct Lava_pool {
@@ -4249,10 +4795,20 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 						roofs.push_back(obj);
 					}
 					roof_tops.push_back(obj);
+					const Shape_info& info = obj->get_info();
+					const int         fr   = obj->get_framenum();
+					if (pitch_roofs && info.get_3d_xtiles(fr) == 4 && info.get_3d_ytiles(fr) == 4 && info.get_3d_height() == 1) {
+						int x, y, land = 0;
+						gwin->get_shape_location(obj, x, y, &land);
+						constexpr int inset = Roof_lighting::piece_size - 1;
+						frame_out.roof_lighting.pieces.push_back(
+								{x - inset, y - inset, 4 * (obj->get_lift() + 1) + land, Roof_cover(obj->get_shapenum())});
+					}
 					haunt_objs.emplace_back(obj, Haunt::Roof);
 				}
 				// Trees and big bushes (3 lifts or more) for rooks to settle in.
 				if (!dungeon && !has_dungeon) {
+					rook_site(obj, table);
 					const Gbuf::Material m = table.material(obj->get_shapenum(), obj->get_framenum());
 					if (m == Gbuf::Forest || (m == Gbuf::Organic && obj->get_info().get_3d_height() >= 3)) {
 						roost_objs.push_back(obj);
@@ -4281,7 +4837,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 							const float oy = k == 3 ? 10.0f : k == 4 ? -10.0f : 0.0f;
 							roofed         = roofed || Roofed(cx + ox, cy + oy, float(box.za));
 						}
-						if (obj->get_lift() < top && !roofed) {
+						if (obj->get_lift() < top && !roofed && (!fire || Light_brightness(obj) > 0)) {
 							s.z      = float(box.zb);
 							s.amount = fire ? 0.6f : 1.0f;    // (Fires: less.)
 							if (!fire && seasons) {    // Chimneys: little in summer (cooking), a lot in winter.
@@ -4337,7 +4893,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				}
 				// For the other creatures (Black Gate's things): scraps of food,
 				// dung, bodies and troughs (flies), coops and haystacks (hens),
-				// doors on the ground floor (a cat on the doorstep),
+				// doors on the ground floor (a cat by the doorstep),
 				// instruments (music), and stores on the ground floor: sacks,
 				// barrels, crates, kegs, haystacks, scraps (mice).
 				const bool ground_floor = !dungeon && !has_dungeon && obj->get_lift() == 0;
@@ -4413,7 +4969,25 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 					// The water surface is the top of the box (as the G-buffer
 					// has it); screen spot + height = world position.
 					const float z = float(box.zb);
-					frame_out.fountains.push_back({x + w[0] + z, y + w[1] + z, z, w[2]});
+					// Lasher's pool in Destard. Other fountains use the same art.
+					const bool luminous = GAME_BG && dungeon && gwin->get_map()->get_num() == 0
+										  && obj->get_shapenum() == 893 && obj->get_tile() == Tile_coord(831, 2207, 0)
+										  && w[2] > 0.0f;
+					// The radius sign carries the emission flag to the water and spray passes.
+					const Fountain f{x + w[0] + z, y + w[1] + z, z, luminous ? -w[2] : w[2]};
+					frame_out.fountains.push_back(f);
+					if (luminous) {
+						// Cast light from the rising water, clear of the stone rim.
+						Point_light pool = Light_for(Hd_light{3, 0.12f, 0.84f, 0.81f, 0.0f}, 3);
+						pool.x = f.x;
+						pool.y = f.y;
+						pool.z = z + 6.0f;
+						pool.half_x = std::max(pool.x - box.xa, box.xb - pool.x) + 1.0f;
+						pool.half_y = std::max(pool.y - box.ya, box.yb - pool.y) + 1.0f;
+						pool.z_min = box.za - 1.0f;
+						pool.z_max = z + 1.0f;
+						lights.push_back(pool);
+					}
 				}
 				const Hd_light* kind       = nullptr;
 				const int       brightness = Light_brightness(obj, &kind);
@@ -4765,7 +5339,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 			o.half_width = 0.5f * (ew ? box.xb - box.xa : box.yb - box.ya);
 			o.height     = std::max(4.0f, float(box.zb - box.za));
 			o.window     = true;
-			o.let_in     = table.is_shut(win->get_shapenum()) ? 0.3f : 1.0f;
+			o.let_in     = table.is_shut(win->get_shapenum(), win->get_framenum()) ? 0.3f : 1.0f;
 			// (Shutters beside a window, a window in two pieces: once, and
 			// shut if any piece is.)
 			bool same = false;
@@ -4972,9 +5546,28 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 		int             y;
 		gwin->get_shape_location(obj, x, y);
 		const Gbuf_stamp box = Object_stamp(obj, x, y);
-		Hd_light         kind;
+		Hd_light kind;
+		// Translucent pixels retain the underlying wall or pavement for
+		// lighting. Supply their own height to the stereo pass only.
+		using Form = relit::EffectForm;
+		Form form = Form::Flat;
+		switch (m->style) {
+		case Hd_magic::Portal: form = Form::Gate; break;
+		case Hd_magic::Energy: form = Form::Energy; break;
+		case Hd_magic::Poison: form = Form::Vapour; break;
+		case Hd_magic::Sleep: form = Form::Sleep; break;
+		default: break;
+		}
+		const auto* art = (m->own || form != Form::Flat) ? &Glow_of(*obj, form) : nullptr;
+		if (art && !art->rise.empty()) {
+			const auto* frame = obj->get_shape();
+			if (frame && art->rise.size() == size_t(frame->get_width()) * frame->get_height()) {
+				frame_out.effect_stamps.push_back({x - frame->get_xleft(), y - frame->get_yabove(), frame->get_width(),
+													  frame->get_height(), box.za, art->rise.data(), box.glow_kind});
+			}
+		}
 		if (m->own) {
-			const Sprite_glow& own = Glow_of(ShapeID(obj->get_shapenum(), obj->get_framenum()));
+			const Sprite_glow& own = *art;
 			kind.r                 = own.pixels > 0 ? own.r : 0.6f;
 			kind.g                 = own.pixels > 0 ? own.g : 0.7f;
 			kind.b                 = own.pixels > 0 ? own.b : 1.0f;
@@ -5096,7 +5689,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 			// It rises out of the ground as it appears, and drifts up a little
 			// as it goes.
 			const float rise = 1.0f - std::exp(-t / 1.2f);
-			w.z = ws.ground + 2.0f + 9.0f * rise + 2.5f * std::sin(t * 0.9f + s) * rise + 1.0f * std::sin(t * 2.3f)
+			w.z = ws.ground + 2.0f + 14.0f * rise + 2.5f * std::sin(t * 0.9f + s) * rise + 1.0f * std::sin(t * 2.3f)
 				  + std::max(0.0f, t - (ws.life - 2.5f)) * 2.0f;
 			w.alpha = std::max(alpha, 0.0f);
 			frame_out.wisps.push_back(w);
@@ -5145,7 +5738,8 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 		for (Actor* act : enchanted) {
 			// (Not a swarm of insects: a cloud of specks cast a figure's
 			// shadow, as tall as the sprite is drawn.)
-			if (act->get_flag(Obj_flags::invisible) || act->is_dead() || table.is_swarm(act->get_shapenum())) {
+			if (act->get_flag(Obj_flags::invisible) || act->is_dead() || table.is_swarm(act->get_shapenum())
+				|| (GAME_BG && act->get_shapenum() == 534)) {
 				continue;
 			}
 			int x;
@@ -5160,6 +5754,15 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 			// How tall they are drawn (for their shadows): the sprite above the feet.
 			const Shape_frame* fr = act->get_shape();
 			w.height = fr ? float(std::max(fr->get_yabove() - 3, 0)) : float(box.zb - box.za);
+			if (fr && relit::actor_relief(act->get_shapenum(), GAME_BG) == relit::Relief::Alligator) {
+				const auto& pose = relit::cached_pose(act->get_shape(), box, relit::Relief::Alligator);
+				if (pose.peak) {
+					w.height = float(pose.peak);
+					w.radius = std::min(w.radius, 3.5f);
+					w.x      = x + box.za + pose.shadow_x;
+					w.y      = y + box.za + pose.shadow_y;
+				}
+			}
 			// What they're standing in.
 			w.ground          = Walker::Dry;
 			bool snow_ground = false;    // (Snow in the ground's own art.)
@@ -5188,6 +5791,29 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				tr = {ax, ay, 0, 0, ax, ay, 1, now_ms};
 			}
 			const float dt = std::max((now_ms - tr.seen) / 1000.0f, 0.001f);
+			// The head follows the feet smoothly across tile steps. The tail
+			// follows more slowly, so the wake bends and settles after a stop.
+			// Both are reset by the teleport check above. Independent of dust.
+			if (dungeon && frame_out.on(Light_frame::Fx_mist) && (act == av || act->is_in_party()) && act->get_lift() < 3) {
+				auto&     m   = tr.mist;
+				const int map = gwin->get_map()->get_num();
+				if (tr.mist_map != map) {
+					tr.mist_map = map;
+					m           = {ax, ay, ax, ay};
+				} else if (now_ms > tr.seen) {
+					const float head = 1.0f - std::exp(-dt * 16.0f);
+					const float tail = 1.0f - std::exp(-dt * 1.65f);
+					m.x += (ax - m.x) * head;
+					m.y += (ay - m.y) * head;
+					m.tail_x += (m.x - m.tail_x) * tail;
+					m.tail_y += (m.y - m.tail_y) * tail;
+				}
+				if (std::hypot(m.x - m.tail_x, m.y - m.tail_y) > 0.5f) {
+					frame_out.mist_trails.push_back(m);
+				}
+			} else {
+				tr.mist_map = -1;
+			}
 			if (now_ms > tr.seen) {
 				const float k = std::min(dt * 6.0f, 1.0f);
 				tr.vx += (std::clamp((ax - tr.x) / dt, -60.0f, 60.0f) - tr.vx) * k;
@@ -5514,7 +6140,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 		}
 		// What the other creatures keep to (Game_window::update_wildlife):
 		// a few roofs and trees for bats at night; rubbish with flies over
-		// it, the nearest the middle; coops with hens; doorsteps a cat lies
+		// it, the nearest the middle; coops with hens; doorsteps a cat rests
 		// by (some, the nearest); instruments someone's at; stores with
 		// mice about them (some, the nearest).
 		haunts.clear();
@@ -5527,11 +6153,17 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 			const uint32     h = Hash_tile(t.tx, t.ty, 0xba7u + uint32(kind));
 			// (A door with its doorstep found already, shut or open.)
 			const Doorstep* step = kind == Haunt::Door ? Doorstep_by(t.tx, t.ty) : nullptr;
+			// Both halves of a double door can lead to the same doorstep.
+			if (step && std::any_of(nearest[1].begin(), nearest[1].end(), [step](const auto& entry) {
+					return entry.second.tx == step->tx && entry.second.ty == step->ty;
+				})) {
+				continue;
+			}
 			// (Some of each; flies over every body.)
 			const int  shape = obj->get_shapenum();
 			const bool some  = kind == Haunt::Roof ? h % 100 < 4
 							   : kind == Haunt::Tree ? h % 100 < 2
-							   : kind == Haunt::Door ? step || h % 100 < 25
+							   : kind == Haunt::Door ? step || h % 100 < 20
 							   : kind == Haunt::Stores ? h % 100 < 40
 							   : kind == Haunt::Rubbish && (shape == 415 || shape == 719 || shape == 741) ? h % 100 < 50
 							   : kind == Haunt::Coop && shape == 1023 ? h % 100 < 50
@@ -5571,7 +6203,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				}
 			} else if (kind == Haunt::Door) {
 				// Out of the door: open ground on one side of the wall, a roof
-				// over the other.  The cat lies beside the doorway outside.
+				// over the other.  The cat rests beside the doorway outside.
 				const bool ew   = xt >= yt;    // (In a wall running east-west.)
 				const int  mx   = t.tx - (xt - 1) / 2;
 				const int  my   = t.ty - (yt - 1) / 2;
@@ -5595,14 +6227,20 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 					if (!Open_ground(ox, oy) || !in || in->is_roof(lx, ly, 0) == 255) {
 						continue;
 					}
+					std::tie(p.x, p.y) = centre(ox, oy);
 					for (int k = 0; k < 2 && !done; k++) {
 						const bool after = ((h >> 8) & 1) != uint32(k);
-						const int  cx    = ew ? (after ? t.tx + 1 : t.tx - xt) : ox;
-						const int  cy    = ew ? oy : (after ? t.ty + 1 : t.ty - yt);
-						if (Open_ground(cx, cy)) {
-							std::tie(p.x, p.y)           = centre(ox, oy);
-							std::tie(p.spot_x, p.spot_y) = centre(cx, cy);
-							done                         = true;
+						// Leave room for the whole cat beside the opening,
+						// one tile out from the threshold. Including the
+						// tail it spans three tiles along the wall.
+						const int cx = ew ? (after ? t.tx + 2 : t.tx - xt - 1) : ox + side;
+						const int cy = ew ? oy + side : (after ? t.ty + 2 : t.ty - yt - 1);
+						const int dx = ew ? 1 : 0;
+						const int dy = ew ? 0 : 1;
+						std::tie(p.spot_x, p.spot_y) = centre(cx, cy);
+						if (Open_ground(cx - dx, cy - dy) && Open_ground(cx + dx, cy + dy)
+							&& Open_path(p.x, p.y, p.spot_x, p.spot_y)) {
+							done = true;
 							if (doorsteps.size() > 4000) {
 								doorsteps.clear();
 							}
@@ -5626,6 +6264,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				if (!played) {
 					continue;
 				}
+				players[(uint64_t(uint32(p.tx)) << 24) | uint32(p.ty)].instrument = weak_from_obj(obj);
 			}
 			if (kind == Haunt::Rubbish || kind == Haunt::Door || kind == Haunt::Stores) {
 				const float sx = p.x - wx - p.z - mid_x;
@@ -5635,7 +6274,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				haunts.push_back(p);
 			}
 		}
-		constexpr size_t most[3] = {10, 3, 5};
+		constexpr size_t most[3] = {10, 2, 5};
 		for (int k = 0; k < 3; k++) {
 			std::sort(nearest[k].begin(), nearest[k].end(), [](const auto& a, const auto& b) {
 				return a.first < b.first;
@@ -5685,7 +6324,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				scorch_records.end());
 		if (frame_out.on(Light_frame::Fx_smoke)) {    // (Sparks and flashes are with smoke and fire.)
 			// (The newest first, so a burst of blows keeps the latest.)
-			int shown = 0;
+			int shown = 0, flashes_added = 0;
 			for (auto it = impact_records.rbegin(); it != impact_records.rend() && shown < 8; ++it) {
 				const Impact_record& r = *it;
 				if (since(r.when) < 0) {
@@ -5725,7 +6364,10 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				kind.b          = f.b;
 				kind.flicker    = 0;
 				Point_light l   = Light_for(kind, r.heavy ? 4 : 3);
-				const float dim = (1.0f - m.age / f.life) * f.strength * (r.heavy ? 1.5f : 1.0f);
+				// Give a heavy physical contact a bright, short leading edge.
+				const bool physical = r.kind == Impact::blood || r.kind == Impact::bone;
+				const float peak = physical && r.heavy ? 1.2f * std::max(0.f, 1.f - m.age / .085f) : 0.f;
+				const float dim = (1.f - m.age / f.life) * f.strength * (r.heavy ? 1.5f : 1.f) + peak;
 				l.r *= dim;
 				l.g *= dim;
 				l.b *= dim;
@@ -5736,7 +6378,19 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 				l.half_y = 0;
 				l.z_min  = m.z;
 				l.z_max  = m.z;
-				lights.insert(lights.begin(), l);    // (Shadowed: it's close.)
+				// Several damage events on the same actor can share the
+				// same flash. Keep the particles and sum the light once.
+				auto same = std::find_if(lights.begin(), lights.begin() + flashes_added, [&](const Point_light& f) {
+					return f.x == l.x && f.y == l.y && f.z == l.z && f.radius == l.radius;
+				});
+				if (same != lights.begin() + flashes_added) {
+					same->r += l.r;
+					same->g += l.g;
+					same->b += l.b;
+				} else {
+					lights.insert(lights.begin(), l);
+					++flashes_added;
+				}
 			}
 			// Scorched ground, the newest first; a glow in it while it's
 			// fresh.
@@ -5897,7 +6551,25 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 			lights.push_back(l);
 			frame_out.motes.push_back({l.x, l.y, l.z, 3.0f, kind.r, kind.g, kind.b});
 		}
-		if (table.is_dragon(act->get_shapenum()) && !act->is_dead() && act->get_flag(Obj_flags::invisible) == 0) {
+		if (luminous_unicorn(act) && act->get_lift() < gwin->get_render_skip_lift()) {
+			// A soft light at the chest stays steady as the head bobs.
+			Point_light light = Light_for(Hd_light{3, 0.56f, 0.73f, 1.0f, 0.0f}, 3);
+			light.x      = cx;
+			light.y      = cy;
+			light.z      = box.za + (box.zb - box.za) * 0.65f;
+			light.half_x = 0.5f * (box.xb - box.xa) + 1.0f;
+			light.half_y = 0.5f * (box.yb - box.ya) + 1.0f;
+			light.z_min  = box.za - 1.0f;
+			light.z_max  = box.zb + 2.0f;
+			lights.push_back(light);
+			const auto& horn = unicorn_horn(act->get_shape(), box);
+			if (horn.dx != 0 || horn.dy != 0) {
+				const float z = float(box.za + horn.height);
+				frame_out.motes.push_back({x + horn.x + z, y + horn.y + z, z, 12.0f,
+										   horn.dx, horn.dy, float(act->get_npc_num()), Magic_motes::Unicorn});
+			}
+		}
+		if (table.is_dragon(act->get_shapenum()) && !act->is_dead()) {
 			Dragon_fire_of(act, box, x, y, lights, frame_out);
 		}
 		const float hue = enchantment_hue(act);
@@ -5912,6 +6584,40 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 		}
 	}
 
+	// Adjacent blasts often start on the same tick. Share a shadow trace
+	// only for matching frames within one diagonal tile of the first
+	// emitter. Compare the projected centres so subpixel terrain height
+	// differences don't split a group. Keep separate floors independent.
+	struct Blast_light {
+		const Shape_frame* frame;
+		float x, y, z;
+		size_t index;
+		int count;
+	};
+	std::array<Blast_light, 14> blasts;    // At most the shadow map capacity.
+	size_t num_blasts = 0;
+	auto add_blast = [&](const Shape_frame* frame, float x, float y, const Point_light& l) {
+		for (size_t i = 0; i < num_blasts; ++i) {
+			auto& b = blasts[i];
+			auto& light = lights[b.index];
+			if (b.frame != frame || std::abs(b.z - l.z) > 2.0f || std::abs(x - b.x) > c_tilesize || std::abs(y - b.y) > c_tilesize) {
+				continue;
+			}
+			++b.count;
+			light.x += (l.x - light.x) / b.count;
+			light.y += (l.y - light.y) / b.count;
+			light.z += (l.z - light.z) / b.count;
+			light.r += l.r;
+			light.g += l.g;
+			light.b += l.b;
+			return;
+		}
+		if (num_blasts < blasts.size()) {
+			blasts[num_blasts++] = {frame, x, y, l.z, lights.size(), 1};
+		}
+		lights.push_back(l);
+	};
+
 	// Effects: explosions, fireballs, spells.
 	gwin->get_effects()->for_each_effect([&](const Special_effect& effect) {
 		ShapeID sprite;
@@ -5921,8 +6627,22 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 		if (!effect.get_sprite_location(sprite, x, y, lift)) {
 			return;
 		}
-		const Hd_light*    set  = Hd_object_table::get().sprite_light(sprite.get_shapenum());
-		const Sprite_glow& glow = Glow_of(sprite);
+		const auto form = effect.on_effects_layer()
+								  ? relit::effect_form(sprite.get_shapenum(), GAME_SI, sprite.get_shapefile() == SF_SPRITES_VGA)
+								  : relit::EffectForm::Flat;
+		const Sprite_glow& glow = Glow_of(sprite, form);
+		const Shape_frame* frame = sprite.get_shape();
+		const float        cx    = x + (frame ? (frame->get_xright() - frame->get_xleft()) * 0.5f : 0);
+		const float        cy    = y + (frame ? (frame->get_ybelow() - frame->get_yabove()) * 0.5f : 0);
+		// (On the land there: terrain.h.)
+		const float        base  = 4.0f * lift
+							 + Terrain::get().at_px(cx + 4.0f * lift + float(gwin->get_view_px()), cy + 4.0f * lift + float(gwin->get_view_py()));
+		// Record even dim frames, before the independent light cutoff.
+		if (frame && !glow.rise.empty() && glow.rise.size() == size_t(frame->get_width()) * frame->get_height()) {
+			frame_out.effect_stamps.push_back({x - frame->get_xleft(), y - frame->get_yabove(), frame->get_width(),
+											  frame->get_height(), int(base), glow.rise.data()});
+		}
+		const Hd_light* set = Hd_object_table::get().sprite_light(sprite.get_shapenum());
 		float brightness = set && set->brightness >= 0 ? set->brightness : std::min(8.0f, std::sqrt(float(glow.pixels)) / 4);
 		if (brightness < 0.75f || (!set && glow.pixels == 0)) {
 			return;
@@ -5937,22 +6657,18 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 		l.r *= 1.5f;
 		l.g *= 1.5f;
 		l.b *= 1.5f;
-		// Effect sprites are drawn flat over their spot, not raised by their
-		// height, so put the light above the frame's middle as seen on
-		// screen, as high as the frame is half tall: its pool of light then
-		// centres under the fire, and it lights walls from up in the fire.
-		const Shape_frame* frame = sprite.get_shape();
-		const float        cx    = x + (frame ? (frame->get_xright() - frame->get_xleft()) * 0.5f : 0);
-		const float        cy    = y + (frame ? (frame->get_ybelow() - frame->get_yabove()) * 0.5f : 0);
-		// (On the land there: terrain.h.)
-		const float        base  = 4.0f * lift
-							 + Terrain::get().at_px(cx + 4.0f * lift + float(gwin->get_view_px()), cy + 4.0f * lift + float(gwin->get_view_py()));
+		// Keep the light over the middle of the painted frame. The
+		// visible sprite has its own depth, independent of this emitter.
 		l.z                      = base + std::max(8.0f, frame ? frame->get_height() * 0.5f : 0);
 		l.x                      = cx + base;
 		l.y                      = cy + base;
-		lights.push_back(l);
+		if (frame && dynamic_cast<const Explosion_effect*>(&effect)) {
+			add_blast(frame, cx, cy, l);
+		} else {
+			lights.push_back(l);
+		}
 		// Spells give off motes of their colour.
-		if (Hd_object_table::get().is_spell_sprite(sprite.get_shapenum())) {
+		if (sprite.get_shapefile() == SF_SPRITES_VGA && Hd_object_table::get().is_spell_sprite(sprite.get_shapenum())) {
 			const float spread = frame ? 0.3f * std::max(frame->get_width(), frame->get_height()) : 6.0f;
 			frame_out.motes.push_back({l.x, l.y, base, spread, kind.r, kind.g, kind.b, Magic_motes::Spell});
 		}
@@ -5962,7 +6678,7 @@ void Game_render::collect_lights(std::vector<Point_light>& lights) {
 	Actor*    party[9];
 	const int cnt = gwin->get_party(party, 1);
 	for (int i = 0; i < cnt; i++) {
-		if (party[i]->get_light_source() > 0) {
+		if (party[i]->get_map() == gwin->get_map() && party[i]->get_light_source() > 0) {
 			add(party[i], party[i]->get_light_source() + 1, Hd_object_table::default_light(), 0.7f, true);
 		}
 	}
@@ -6123,6 +6839,22 @@ void Game_window::update_lighting() {
 	}
 	frame.world_x     = float(scrolltx * c_tilesize + get_scrolltx_lo());
 	frame.world_y     = float(scrollty * c_tilesize + get_scrollty_lo());
+	// Retain the fractional camera position separately. World lighting and
+	// sprite stamping must still agree on the integer origin of the image.
+	frame.view_fraction_x = frame.view_fraction_y = 0;
+	if (smooth_walk && walk_lock && follow_epoch == scroll_epoch && !moving_barge) {
+		const Actor* cam = camera_actor ? camera_actor : main_actor;
+		float        fx, fy;
+		int          dx, dy;
+		cam->get_walk_offset_f(frame_ticks, fx, fy);
+		cam->get_walk_offset(frame_ticks, dx, dy);
+		if (walk_lock & 1) {
+			frame.view_fraction_x = fx - float(dx);
+		}
+		if (walk_lock & 2) {
+			frame.view_fraction_y = fy - float(dy);
+		}
+	}
 	if (frame.hd_water && !in_dungeon) {
 		Update_river_flow(frame, map->get_num(), scrolltx, scrollty);
 	}
@@ -6527,9 +7259,18 @@ void Game_window::update_lighting() {
 			dest = std::max(dest, amount);
 		}
 	});
-	if (!frame.hd_weather) {    // The original sprites show instead.
-		rain = snow = 0;
-	}
+	// Eggs can replace or remove every weather effect in a single step.
+	// Ease the visible precipitation independently of those script events.
+	// Keep the same rain front if the party steps back across a boundary.
+	const float clearing = 1.0f - std::exp(-cloud_dt / 2.0f);
+	auto blend = [clearing](float current, float target) {
+		const float next = current + (target - current) * clearing;
+		return target == 0 && next < 0.002f ? 0.0f : next;
+	};
+	frame.fx_rain = frame.hd_weather ? blend(frame.fx_rain, rain) : 0;
+	frame.fx_snow = frame.hd_weather ? blend(frame.fx_snow, snow) : 0;
+	rain = frame.fx_rain;
+	snow = frame.fx_snow;
 	// The ground outside goes on getting wet or snowed on while the Avatar
 	// is indoors or underground; only the falling rain and snow are hidden.
 	const float fall_rain = rain;
@@ -6594,7 +7335,7 @@ void Game_window::update_lighting() {
 	}
 	// (The game itself has no fog at night; the lighting keeps it.)
 	const float fog_amount = std::max((fog || clock->is_foggy()) ? 1.0f : 0.0f, seasons ? sky.fog : 0.0f);
-	frame.fog              = !in_dungeon && frame.hd_weather ? fog_amount : 0.0f;
+	frame.fog              = !in_dungeon && frame.hd_weather ? blend(frame.fog, fog_amount) : 0.0f;
 	// Clouds' shadows: many when it's cloudy, a few on a fair day, or as
 	// set; eased in and out.
 	float cloud_target = clouds ? 1.0f : seasons ? 0.1f + 0.9f * sky.cloud : 0.35f;
@@ -6621,21 +7362,23 @@ void Game_window::update_lighting() {
 	frame.clouds += (cloud_target - frame.clouds) * ease;
 	// Surfaces get wet in the rain and dry off slowly afterwards; snow
 	// settles and melts (real-time seconds).
-	static Uint64 last_ticks = SDL_GetTicks();
-	const Uint64  now        = SDL_GetTicks();
-	const float   dt         = std::min(float(now - last_ticks) / 1000.0f, 0.5f);
-	last_ticks               = now;
+	const float dt = cloud_dt;
 	if (!frame.ground_held) {
 		frame.fx_wetness    = std::clamp(frame.fx_wetness + dt * (fall_rain > 0.05f ? 0.25f * fall_rain : -0.01f), 0.0f, 1.0f);
 		frame.fx_snow_cover = std::clamp(frame.fx_snow_cover + dt * (fall_snow > 0.05f ? 0.03f * fall_snow : -0.006f), 0.0f, 1.0f);
+		// A new climate sample can be dry or bare just across the next
+		// boundary. Let puddles and settled snow recede more slowly than
+		// the weather overhead, even when crossing back and forth.
 		const float k = 1.0f - std::exp(-dt / 1.5f);
-		if (seasons) {    // The ground as the days' weather has left it; eased, for going somewhere else.
-			frame.wetness += (std::max(frame.fx_wetness, climate.ground().wet) - frame.wetness) * k;
-			frame.snow_cover += (std::max(frame.fx_snow_cover, climate.ground().snow) - frame.snow_cover) * k;
-		} else {
-			frame.wetness    = frame.fx_wetness;
-			frame.snow_cover = frame.fx_snow_cover;
-		}
+		const float drying = 1.0f - std::exp(-dt / 12.0f);
+		auto ground = [k, drying](float& current, float target) {
+			current += (target - current) * (target < current ? drying : k);
+			if (target == 0 && current < 0.001f) {
+				current = 0;
+			}
+		};
+		ground(frame.wetness, std::max(frame.fx_wetness, seasons ? climate.ground().wet : 0.0f));
+		ground(frame.snow_cover, std::max(frame.fx_snow_cover, seasons ? climate.ground().snow : 0.0f));
 		// Puddles frozen over: only with the seasons, which know the frosts.
 		frame.ice += ((seasons ? climate.ground().ice : 0.0f) - frame.ice) * k;
 	}
@@ -6797,7 +7540,9 @@ void Game_window::paint(
 		const int cnt           = get_party(party, 1);
 		int       carried_light = 0;
 		for (int i = 0; i < cnt; i++) {
-			carried_light += Get_light_strength(party[i], main_actor, party[i]->get_light_source());
+			if (party[i]->get_map() == get_map()) {
+				carried_light += Get_light_strength(party[i], main_actor, party[i]->get_light_source());
+			}
 		}
 		// Also check light spell.
 		if (special_light && clock->get_total_minutes() > special_light) {
@@ -7091,6 +7836,7 @@ static bool Art_has_sea(int shapenum, int framenum, Shape_frame* frame) {
  *  over the chunk, it took most of a frame while walking.)
  */
 struct Raised_flats {
+	uint64 texture_revision = 0;
 	static constexpr int G = c_tiles_per_chunk + 3;
 	int                       cx = -1;
 	int                       cy = -1;
@@ -7108,7 +7854,8 @@ struct Raised_flats {
 };
 
 static bool Paint_raised_flats(
-		Game_window* gwin, Map_chunk* olist, Image_buffer8* cflats, int cx, int cy, int xoff, int yoff) {
+		Game_window* gwin, Map_chunk* olist, Image_buffer8* cflats, int cx, int cy, int xoff, int yoff,
+		const World_editor::GroundPaint* paint) {
 	constexpr int N = c_tiles_per_chunk;
 	constexpr int C = c_chunksize;
 	constexpr int G = N + 3;    // Corners -1..17 of the chunk's tiles.
@@ -7164,7 +7911,9 @@ static bool Paint_raised_flats(
 		}
 		return true;
 	};
-	if (slot && slot->grid == grid && slot->shade == shade && slot->palette == palette && same_art(*slot)) {
+	const uint64 revision = paint ? paint->revision : 0;
+	if (slot && slot->texture_revision == revision && slot->grid == grid && slot->shade == shade && slot->palette == palette
+		&& same_art(*slot)) {
 		slot->used = ++uses;
 		paint_out(*slot);
 		return true;
@@ -7175,6 +7924,7 @@ static bool Paint_raised_flats(
 		});
 	}
 	Raised_flats& out = *slot;
+	out.texture_revision = revision;
 	out.cx            = cx;
 	out.cy            = cy;
 	out.grid          = grid;
@@ -7247,11 +7997,15 @@ static bool Paint_raised_flats(
 			}
 			shape[k] = flat.get_shapenum();
 			const Gbuf::Material m = table.material(flat.get_shapenum(), flat.get_framenum());
+			if (m == Gbuf::Solid) {
+				glow[k] = relit::floor_tag(shape[k], flat.get_framenum(), GAME_BG, GAME_SI);
+			}
 			if (m == Gbuf::Swamp || m == Gbuf::Water || flat.get_info().is_water()) {
 				value[k] = Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, m == Gbuf::Swamp ? Gbuf::Swamp : Gbuf::Water);
 				kind[k]  = m == Gbuf::Swamp ? 0 : 1;
 			} else if (m == Gbuf::Grass || m == Gbuf::Sand || m == Gbuf::Track || m == Gbuf::Polished || m == Gbuf::Snow) {
-				value[k] = Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, m);
+				const bool stone = m == Gbuf::Polished && shape[k] == 21;
+				value[k] = Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, stone ? (m | Gbuf::Mapped) : int(m));
 				kind[k]  = m == Gbuf::Grass ? 2
 						   : m == Gbuf::Snow && Art_has_sea(flat.get_shapenum(), flat.get_framenum(), flat.get_shape()) ? 3
 																														 : 0;
@@ -7279,7 +8033,9 @@ static bool Paint_raised_flats(
 			const int    run  = std::max(1, 1 + h - next);    // (Down to where the next one starts.)
 			const size_t tile = size_t((py / c_tilesize) * N + px / c_tilesize);
 			const uint32 n    = Gbuf::pack_normal(-shade * sx[k], -shade * sy[k], 1.0f) | glow[tile];
-			const unsigned char own = src[size_t(py) * spitch + px];
+			const auto* brush = paint ? &paint->pixels[size_t(py) * C + px] : nullptr;
+			const bool painted = brush && brush->material;
+			const unsigned char own = painted ? brush->color : src[size_t(py) * spitch + px];
 			for (int r = 0; r < run; r++) {
 				// Drawn further down to fill the slope, grass and sand aren't
 				// repeated (the ground looked combed towards the viewer: every
@@ -7300,7 +8056,11 @@ static bool Paint_raised_flats(
 							|| shape[size_t((ay / c_tilesize) * N + ax / c_tilesize)] != shape[tile]) {
 							continue;
 						}
-						const unsigned char beside = src[size_t(ay) * spitch + ax];
+						const auto* other = paint ? &paint->pixels[size_t(ay) * C + ax] : nullptr;
+						if (other && other->material != brush->material) {
+							continue;
+						}
+						const unsigned char beside = painted ? other->color : src[size_t(ay) * spitch + ax];
 						if (grassy[own] ? grassy[beside] : sandy[beside]) {
 							qx = ax;
 							qy = ay;
@@ -7309,9 +8069,11 @@ static bool Paint_raised_flats(
 					}
 				}
 				const size_t        from = size_t((qy / c_tilesize) * N + qx / c_tilesize);
-				const unsigned char pix  = src[size_t(qy) * spitch + qx];
+				const unsigned char pix  = painted ? paint->pixels[size_t(qy) * C + qx].color : src[size_t(qy) * spitch + qx];
 				uint32              g    = value[from];
-				if (kind[from] == 1) {    // (A shore's sand and grass.)
+				if (painted) {
+					g = Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, brush->material);
+				} else if (kind[from] == 1) {    // (A shore's sand and grass.)
 					g = sandy[pix] ? with_material(g, Gbuf::Sand) : grassy[pix] ? with_material(g, Gbuf::Grass) : g;
 				} else if (kind[from] == 2 && sandy[pix]) {
 					g = with_material(g, Gbuf::Sand);
@@ -7441,6 +8203,7 @@ static bool Paint_raised_flat_object(Game_window* gwin, Game_object* obj, int x,
 	// (Black Gate's blood uses 251, which otherwise cycles yellow).
 	auto*      shapes = Shape_manager::get_instance();
 	const bool translucent = obj->is_translucent() && !obj->get_palette_transform();
+	const auto* relief      = relit::ground_map(obj, box);
 	const int  first = translucent ? 255 - int(shapes->get_xforms_cnt()) : 255;
 	for (int d = -(fh - 1); d < fw; d++) {
 		const int start = std::max(d, 0);
@@ -7476,6 +8239,14 @@ static bool Paint_raised_flat_object(Game_window* gwin, Game_object* obj, int x,
 					continue;
 				}
 				const int z = std::clamp(h - r, 0, 255);
+				if (relief && i < relief->w && j < relief->h) {
+					const int k     = j * relief->w + i;
+					const int top_z = std::min(255, z + relief->height[k]);
+					ib->put_ground8(
+							p0, dx, dy, (value & ~0xffffu) | uint32(top_z) | (uint32(z) << 8),
+							(n & 0xffff0000u) | relief->normals[k]);
+					continue;
+				}
 				ib->put_ground8(
 						p0, dx, dy,
 						((sea && sea[p0] ? sea_value : value) & ~0xffffu) | uint32(z) | (uint32(z) << 8), n);
@@ -7623,8 +8394,9 @@ void Game_render::paint_chunk_flats(
 	Map_chunk*   olist = gwin->map->get_chunk(cx, cy);
 	// Paint flat tiles.
 	Image_buffer8* cflats = olist->get_rendered_flats();
+	const auto* paint = cflats ? World_editor::ground_paint(gwin->map->get_num(), cx, cy) : nullptr;
 	if (cflats && Terrain::get().raised() && gwin->win->get_ib8()->get_gbuffer()
-		&& Paint_raised_flats(gwin, olist, cflats, cx, cy, xoff, yoff)) {    // (The land raised: terrain.h.)
+		&& Paint_raised_flats(gwin, olist, cflats, cx, cy, xoff, yoff, paint)) {    // (The land raised: terrain.h.)
 		return;
 	}
 	if (cflats) {
@@ -7641,6 +8413,7 @@ void Game_render::paint_chunk_flats(
 			const Gbuf_stamp sand  = Gbuf_stamp::constant(Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, Gbuf::Sand));
 			const Gbuf_stamp track = Gbuf_stamp::constant(Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, Gbuf::Track));
 			const Gbuf_stamp shiny = Gbuf_stamp::constant(Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, Gbuf::Polished));
+			const Gbuf_stamp stone = Gbuf_stamp::constant(Gbuf::pack(0, 0, Gbuf::Ground, Gbuf::Polished | Gbuf::Mapped));
 			const Gbuf_stamp dusty = Gbuf_stamp::constant(Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, Gbuf::Solid | Gbuf::Dusted));
 			const Gbuf_stamp snow  = Gbuf_stamp::constant(Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, Gbuf::Snow));
 			const bool* sandy  = Sandy_colours();
@@ -7654,6 +8427,13 @@ void Game_render::paint_chunk_flats(
 					const Gbuf::Material m = Hd_object_table::get().material(flat.get_shapenum(), flat.get_framenum());
 					const int px = xoff + tx * c_tilesize;
 					const int py = yoff + ty * c_tilesize;
+					if (m == Gbuf::Solid) {
+						if (const auto tag = relit::floor_tag(flat.get_shapenum(), flat.get_framenum(), GAME_BG, GAME_SI)) {
+							ib->set_gstamp(Gbuf_stamp::constant(Gbuf::ground_pixel, Gbuf::up_normal | tag));
+							ib->gstamp_rect(px, py, c_tilesize, c_tilesize);
+							continue;
+						}
+					}
 					if (m == Gbuf::Swamp || m == Gbuf::Water || flat.get_info().is_water()) {
 						ib->set_gstamp(m == Gbuf::Swamp ? swamp : water);
 						ib->gstamp_rect(px, py, c_tilesize, c_tilesize);
@@ -7666,7 +8446,7 @@ void Game_render::paint_chunk_flats(
 									   : m == Gbuf::Sand  ? sand
 									   : m == Gbuf::Track ? track
 									   : m == Gbuf::Void  ? space
-														  : shiny);
+														  : flat.get_shapenum() == 21 ? stone : shiny);
 						ib->gstamp_rect(px, py, c_tilesize, c_tilesize);
 						if (m == Gbuf::Grass) {
 							ib->gmaterial_where(px, py, c_tilesize, c_tilesize, sandy, Gbuf::Grass, Gbuf::Sand);
@@ -7680,6 +8460,17 @@ void Game_render::paint_chunk_flats(
 					} else if (Hd_object_table::get().is_dusted(flat.get_shapenum())) {
 						ib->set_gstamp(dusty);
 						ib->gstamp_rect(px, py, c_tilesize, c_tilesize);
+					}
+				}
+			}
+		}
+		if (paint) {
+			for (int y = 0; y < c_chunksize; ++y) {
+				for (int x = 0; x < c_chunksize; ++x) {
+					const auto pixel = paint->pixels[size_t(y) * c_chunksize + x];
+					if (pixel.material) {
+						const auto surface = Gbuf::pack(0, 0, Gbuf::Face_top | Gbuf::Ground, pixel.material);
+						ib->put_ground8(pixel.color, xoff + x, yoff + y, surface, Gbuf::up_normal);
 					}
 				}
 			}
@@ -7763,15 +8554,19 @@ void Game_render::paint_chunk_flat_rles(
 			ib->set_gstamp(prev);
 			continue;
 		}
-		obj->paint();
+		{
+			relit::GroundScope relief(obj, ib->get_gstamp(), x, y, ib->get_gbuffer() != nullptr);
+			obj->paint();
+		}
 		if (ib->get_gstamp().material == Gbuf::Water && ib->get_gbuffer()) {    // (A shore: its sand and grass.)
 			const TileRect r = gwin->get_shape_rect(obj);
 			ib->gmaterial_where(r.x, r.y, r.w, r.h, Sandy_colours(), Gbuf::Water, Gbuf::Sand, Gbuf::Ground);
 			ib->gmaterial_where(r.x, r.y, r.w, r.h, Grassy_colours(), Gbuf::Water, Gbuf::Grass, Gbuf::Ground);
 		} else if (ib->get_gbuffer() && (ib->get_gstamp().material & 0x0f) == Gbuf::Lava) {
 			Lava_bank(ib, gwin->get_shape_rect(obj));
-		} else if (ib->get_gstamp().material == Gbuf::Snow && ib->get_gbuffer()
-				   && Art_has_sea(obj->get_shapenum(), obj->get_framenum(), obj->get_shape())) {    // (A floe: the sea in its art.)
+		} else if (
+				ib->get_gstamp().material == Gbuf::Snow && ib->get_gbuffer()
+				&& Art_has_sea(obj->get_shapenum(), obj->get_framenum(), obj->get_shape())) {    // (A floe: the sea in its art.)
 			const TileRect r = gwin->get_shape_rect(obj);
 			ib->gmaterial_where(r.x, r.y, r.w, r.h, Sea_colours(), Gbuf::Snow, Gbuf::Water);
 		}
@@ -8192,9 +8987,22 @@ void Game_render::paint_one(Game_object* obj) {
 		int          ch;
 		gwin->get_win()->get_ib8()->get_clip(cx, cy, cw, ch);
 		glass->set_clip(cx, cy, cw, ch);
+		// The separate colour layer preserves the scene seen through the
+		// glass. Share only the depth and normal planes during this draw.
+		auto* world = gwin->get_win()->get_ib8();
+		const auto stamp = Object_stamp(obj, bbox_x, bbox_y);
+		relit::GroundScope relief(obj, stamp, bbox_x, bbox_y, world->get_gbuffer() != nullptr);
+		const auto old_stamp = glass->set_gstamp(stamp);
+		auto* old_surface = glass->get_gbuffer();
+		auto* old_normals = glass->get_gnormals();
+		if (relit::ground_pose.map) {
+			glass->set_gbuffer(world->get_gbuffer(), world->get_gnormals());
+		}
 		Image_buffer8* prev = gwin->push_render_target(glass);
 		obj->paint();
 		gwin->pop_render_target(prev);
+		glass->set_gbuffer(old_surface, old_normals);
+		glass->set_gstamp(old_stamp);
 		return;
 	}
 	Image_buffer8*   ib    = Game_window::get_instance()->get_win()->get_ib8();
@@ -8203,7 +9011,10 @@ void Game_render::paint_one(Game_object* obj) {
 	// (treelayer.h), leaving what's behind them in the picture.
 	if (stamp.mode == Gbuf_stamp::Box && (stamp.flags & Gbuf::Actor) == 0
 		&& ((stamp.material & 15) == Gbuf::Forest || Hd_object_table::get().finish(obj->get_shapenum()) == Hd_object_table::Brush)
-		&& Tree_layer::get().paint(Game_window::get_instance(), obj, bbox_x, bbox_y, stamp)) {
+		&& !(GAME_BG && relit::giant_shape(obj->get_shapenum(), obj->get_framenum())) && [&] {
+			   relit::GroundScope relief(obj, stamp, bbox_x, bbox_y);
+			   return Tree_layer::get().paint(Game_window::get_instance(), obj, bbox_x, bbox_y, stamp);
+		   }()) {
 		obj->keep_animating();
 		if (bbox_palindex != -1) {
 			obj->get_info().paint_bbox(bbox_x, bbox_y, obj->get_framenum(), ib, bbox_palindex, 1);
@@ -8221,6 +9032,7 @@ void Game_render::paint_one(Game_object* obj) {
 			   && Paint_raised_flat_object(Game_window::get_instance(), obj, bbox_x, bbox_y, stamp)) {
 		obj->keep_animating();    // (A patch of the ground: laid on it a pixel at a time, as the flat pieces are.)
 	} else {
+		relit::GroundScope relief(obj, stamp, bbox_x, bbox_y, ib->get_gbuffer() != nullptr);
 		obj->paint();
 	}
 	// (A mountain's top with snow on it: the snow in its art is snow.)

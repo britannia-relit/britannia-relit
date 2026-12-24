@@ -764,7 +764,11 @@ static void Extract(
 			continue;
 		}
 		// Read in all frames.
-		Shape*    shape   = ifile.extract_shape(shnum);
+		Shape* shape = ifile.extract_shape(shnum);
+		if (!shape) {
+			cerr << "Shape #" << shnum << " is unavailable" << endl;
+			continue;
+		}
 		const int nframes = shape->get_num_frames();
 		if (nframes != it->nframes) {
 			cerr << "Warning: # frames (" << it->nframes << ") given for shape " << shnum << " doesn't match actual count ("

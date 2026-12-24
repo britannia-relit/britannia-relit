@@ -19,18 +19,22 @@
 #include "pent_include.h"
 
 #include "Audio.h"
+#include "relit_sounds.h"
 
 #include "AudioMixer.h"
 #include "AudioSample.h"
 #include "Configuration.h"
 #include "Flex.h"
 #include "actors.h"
+#include "chunks.h"
 #include "conv.h"
 #include "databuf.h"
 #include "exult.h"
 #include "fnames.h"
 #include "game.h"
+#include "gamemap.h"
 #include "gamewin.h"
+#include "hdlights.h"
 #include "ignore_unused_variable_warning.h"
 #include "utils.h"
 
@@ -39,6 +43,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +51,7 @@
 #include <fstream>
 #include <iostream>
 #include <set>
+#include <sstream>
 
 // #include <crtdbg.h>
 
@@ -100,7 +106,7 @@ SFX_cache_manager::~SFX_cache_manager() {
 
 // For SFX played through 'play_wave_sfx'. Searched cache for
 // the sfx first, then loads from the sfx file if needed.
-AudioSample* SFX_cache_manager::request(Flex* sfx_file, int id) {
+AudioSample* SFX_cache_manager::request(Flex* sfx_file, int id, int base) {
 	SFX_cached* loaded = find_sfx(id);
 	if (!loaded) {
 		SFX_cached& new_sfx = cache[id];
@@ -113,8 +119,10 @@ AudioSample* SFX_cache_manager::request(Flex* sfx_file, int id) {
 		garbage_collect();
 
 		size_t wavlen;    // Read .wav file.
-		auto   wavbuf  = sfx_file->retrieve(id, wavlen);
-		loaded->second = AudioSample::createAudioSample(std::move(wavbuf), wavlen);
+		auto   wavbuf  = sfx_file->retrieve(id - base, wavlen);
+		if (wavbuf && wavlen) {
+			loaded->second = AudioSample::createAudioSample(std::move(wavbuf), wavlen);
+		}
 	}
 
 	if (!loaded->second) {
@@ -293,7 +301,12 @@ bool Audio::can_sfx(const std::string& file, std::string* out) {
 	if (file.empty()) {
 		return false;
 	}
+	// Prefer installed Relit files over stale copies in the working or SFX directory.
+	const bool bundled = file == SFX_RELIT_BG || file == SFX_RELIT_SI || file == "bgactions.flx" || file == "siactions.flx";
 	string options[] = {"", "<SFX>", "<BUNDLE>", "<DATA>"};
+	if (bundled) {
+		std::reverse(std::begin(options), std::end(options));
+	}
 	for (auto& d : options) {
 		string f;
 		if (!d.empty()) {
@@ -316,9 +329,12 @@ bool Audio::can_sfx(const std::string& file, std::string* out) {
 	return false;
 }
 
-// Britannia Relit's own pack: the default when nothing else is chosen.
+// Use the campaign-specific Relit table for numbered effects.
 bool Audio::have_relit_sfx(Exult_Game game, std::string* out) {
-	return game == BLACK_GATE && can_sfx(SFX_RELIT_BG, out);
+	if (game != BLACK_GATE && game != SERPENT_ISLE) {
+		return false;
+	}
+	return can_sfx(game == BLACK_GATE ? SFX_RELIT_BG : SFX_RELIT_SI, out);
 }
 
 bool Audio::have_roland_sfx(Exult_Game game, std::string* out) {
@@ -355,7 +371,171 @@ bool Audio::have_config_sfx(const std::string& game, std::string* out) {
 	return (s != "---") && can_sfx(s, out);
 }
 
+int Audio::action_sfx(const string& action, int fallback) {
+	if (!self || self->action_ids.empty()) {
+		return fallback;
+	}
+	const auto it = self->action_ids.find(action);
+	if (it == self->action_ids.end()) {
+		if (self->trace_sfx && fallback >= 0) {
+			cout << "[Relit SFX] fallback " << action << " -> " << fallback << endl;
+		}
+		return fallback;
+	}
+	return it->second;
+}
+
+int Audio::action_sfx(const char* kind, int source, int fallback) {
+	if (!self || self->action_ids.empty() || source < 0 || fallback < 0 || fallback >= action_base) {
+		return fallback;
+	}
+	const string key = string(kind) + "/" + std::to_string(source) + "/" + std::to_string(fallback);
+	return GAME_SI && std::strcmp(kind, "hit") == 0 ? combat_sfx(key, fallback) : action_sfx(key, fallback);
+}
+
+// Rotate by sample ID so simultaneous fighters sharing a sound get
+// different takes, without consuming the gameplay random sequence.
+int Audio::combat_sfx(const string& action, int fallback) {
+	const int first = action_sfx(action, -1);
+	if (first < 0) {
+		return fallback;
+	}
+	int      takes[6] = {first};
+	unsigned count    = 1;
+	while (count < std::size(takes)) {
+		const int take = action_sfx(action + "/" + std::to_string(count), -1);
+		if (take < 0) {
+			break;
+		}
+		takes[count++] = take;
+	}
+	return takes[self->next_take[first]++ % count];
+}
+
+void Audio::missing_sfx(const string& name) {
+	if (relit_sfx && missing_sounds.insert(name).second) {
+		cerr << "[Relit SFX] missing " << (GAME_SI ? "SI " : "BG ") << name << endl;
+	}
+}
+
+// The combat archive has explicitly scoped si/ keys. Load these first,
+// then fill remaining assignments from Sound Studio's native SI archive.
+// Distinct ID ranges keep equal sample indices separate in the cache.
+void Audio::load_actions(bool island) {
+	const string name = island ? "siactions.flx" : "bgactions.flx";
+	string path;
+	if (!can_sfx(name, &path)) {
+		missing_sfx(name);
+		return;
+	}
+	try {
+		auto   pack = std::make_unique<FlexFile>(path);
+		size_t len  = 0;
+		auto   data = pack->retrieve(0, len);
+		if (!data || !len || len > 1024 * 1024 || pack->number_of_objects() > action_base) {
+			missing_sfx(name + " index");
+			return;
+		}
+		std::istringstream input(string(reinterpret_cast<const char*>(data.get()), len));
+		string             key;
+		if (!(input >> key) || key != (island ? "SI-ACTIONS-1" : "BG-ACTIONS-1")) {
+			missing_sfx(name + " header");
+			return;
+		}
+		string cinematic;
+		config->value("config/audio/effects/cinematic_combat", cinematic, "yes");
+		std::map<string, int>     ids;
+		std::map<int, SoundGroup> groups;
+		while (input >> key) {
+			int index;
+			if (!(input >> index) || index < 1 || unsigned(index) >= pack->number_of_objects()) {
+				missing_sfx(name + " invalid index for " + key);
+				return;
+			}
+			// The two games share recordings but have different weapon and
+			// sound IDs. Unprefixed routes belong exclusively to Black Gate.
+			if (!island && (key.compare(0, 3, "si/") == 0) != GAME_SI) {
+				continue;
+			}
+			if (!island && GAME_SI) {
+				key.erase(0, 3);
+			}
+			if (cinematic == "no" && (key.find("spell-") == 0 || key.find("weight/") == 0 || key.find("presence/") == 0
+									 || key == "heartbeat")) {
+				continue;
+			}
+			const int id = (island ? island_base : action_base) + index;
+			if (key.empty() || !ids.emplace(key, id).second) {
+				missing_sfx(name + " invalid route " + key);
+				return;
+			}
+			if (key.find("melee-impact/") == 0 || key.find("missile-impact/") == 0 || key.find("armor-deflect") == 0
+				|| key.find("hit/") == 0 || key.find("spell-impact/") == 0) {
+				groups[id] = SoundGroup::impact;
+			} else if (key.find("weight/") == 0) {
+				groups[id] = SoundGroup::weight;
+			} else if (key.find("breath/") == 0 || key.find("melee-call/") == 0) {
+				groups[id] = SoundGroup::breath;
+			} else if (key.find("weapon/") == 0 || key.find("monster/") == 0) {
+				groups[id] = SoundGroup::swing;
+			} else if (key.find("presence/") == 0 || key.find("walk-") == 0) {
+				groups[id] = SoundGroup::presence;
+			} else if (key.find("spell-launch/") == 0) {
+				groups[id] = SoundGroup::spell;
+			} else if (key == "heartbeat") {
+				groups[id] = SoundGroup::condition;
+			}
+		}
+		if (ids.empty() || !input.eof()) {
+			missing_sfx(name + " routes");
+			return;
+		}
+		action_groups.merge(groups);
+		cout << (GAME_SI ? "Serpent Isle" : "Black Gate") << " action sounds: " << pack->number_of_objects() - 1 << " samples, "
+			 << ids.size() << " routes from " << path << endl;
+		action_ids.merge(ids);
+		(island ? island_file : action_file) = std::move(pack);
+	} catch (const exult_exception& error) {
+		missing_sfx(name + " " + error.what());
+	}
+}
+
+// Exercise the real decoder and mixer, including every variation. Stop each
+// preview immediately so this developer command cannot exhaust the channels.
+void Audio::audit_sfx() {
+	if (!relit_sfx || !are_effects_enabled()) {
+		cerr << "[Relit SFX] audit requires an active Relit campaign with effects enabled" << endl;
+		return;
+	}
+	int tested = 0, failed = 0;
+	auto check = [&](int id) {
+		const int channel = play_sound_effect(id, 0);
+		if (channel >= 0) {
+			stop_sound_effect(channel);
+		} else {
+			++failed;
+		}
+		++tested;
+	};
+	for (int i = 0; i < (GAME_SI ? 136 : 117); ++i) {
+		check(i);
+	}
+	for (const auto& entry : action_ids) {
+		check(entry.second);
+	}
+	cout << "[Relit SFX] audit " << tested << " assignments, " << failed << " failed, "
+		 << missing_sounds.size() << " missing" << endl;
+}
+
 void Audio::Init_sfx() {
+	action_ids.clear();
+	action_groups.clear();
+	active_sfx_.clear();
+	next_take.clear();
+	action_file.reset();
+	island_file.reset();
+	missing_sounds.clear();
+	trace_sfx = false;
 	sfx_file.reset();
 	relit_sfx = false;
 
@@ -374,6 +554,33 @@ void Audio::Init_sfx() {
 	}
 	// Collection of .wav's?
 	string flex;
+	if (Relit_sounds::supported_game()) {
+		// Old installations may still name a Roland, MIDI or custom pack.
+		// Ignore those preferences here without rewriting mod settings.
+		relit_sfx = true;
+		string trace;
+		config->value("config/audio/effects/trace_relit_sfx", trace, "no");
+		trace_sfx = trace == "yes";
+		const string name = GAME_SI ? SFX_RELIT_SI : SFX_RELIT_BG;
+		if (have_relit_sfx(game, &flex)) {
+			try {
+				sfx_file = std::make_unique<FlexFile>(flex);
+				cout << "Opening digital SFX's file: " << flex << endl;
+				if (sfx_file->number_of_objects() != (GAME_SI ? 136u : 117u)) {
+					missing_sfx(name + " incomplete slot table");
+				}
+			} catch (const exult_exception& error) {
+				missing_sfx(name + " " + error.what());
+			}
+		} else {
+			missing_sfx(name);
+		}
+		load_actions(false);
+		if (GAME_SI) {
+			load_actions(true);
+		}
+		return;
+	}
 #ifdef ENABLE_MIDISFX
 	string v;
 	config->value("config/audio/effects/midi", v, "no");
@@ -386,7 +593,7 @@ void Audio::Init_sfx() {
 	}
 #endif
 	if (!have_config_sfx(Game::get_gametitle(), &flex)) {
-		if (have_relit_sfx(game, &flex) || have_roland_sfx(game, &flex) || have_sblaster_sfx(game, &flex)) {
+		if (have_roland_sfx(game, &flex) || have_sblaster_sfx(game, &flex) || have_relit_sfx(game, &flex)) {
 			const string d   = "config/disk/game/" + Game::get_gametitle() + "/waves";
 			size_t       sep = flex.rfind('/');
 			std::string  pflex;
@@ -403,7 +610,6 @@ void Audio::Init_sfx() {
 		}
 	}
 	cout << "Opening digital SFX's file: \"" << flex << "\"" << endl;
-	relit_sfx = game == BLACK_GATE && flex.substr(flex.find_last_of("/\\") + 1) == SFX_RELIT_BG;
 	sfx_file = std::make_unique<FlexFile>(std::move(flex));
 }
 
@@ -422,12 +628,24 @@ sint32 Audio::copy_and_play_speech(const uint8* sound_data, uint32 len, bool wai
 	return speech_id = play(std::move(new_sound_data), len, wait, volume);
 }
 
-sint32 Audio::copy_and_play_sfx(const uint8* sound_data, uint32 len, bool wait, int volume) {
-	auto new_sound_data = std::make_unique<uint8[]>(len);
-	std::memcpy(new_sound_data.get(), sound_data, len);
-	volume = (volume * sfx_volume) / 100;
-
-	return play(std::move(new_sound_data), len, wait, volume);
+sint32 Audio::copy_and_play_sfx(const uint8* sound_data, uint32 len, bool wait, int volume, SoundGroup group) {
+	ignore_unused_variable_warning(wait);
+	if (!audio_enabled || !effects_enabled || !len || !mixer) {
+		return -1;
+	}
+	auto data = std::make_unique<uint8[]>(len);
+	std::memcpy(data.get(), sound_data, len);
+	AudioSample* sample = AudioSample::createAudioSample(std::move(data), len);
+	if (!sample) {
+		missing_sfx("loose effect decode");
+		return -1;
+	}
+	// Copied effects used to inherit speech priority and bypass room acoustics.
+	volume = volume * sfx_volume / 100;
+	const int priority = group == SoundGroup::breath ? 16 : 0;
+	const auto id = mixer->playSample(sample, 0, priority, false, AUDIO_DEF_PITCH, volume, volume, group);
+	sample->Release();
+	return id;
 }
 
 sint32 Audio::copy_and_play_voice(const uint8* sound_data, uint32 len, int lvol, int rvol) {
@@ -447,13 +665,14 @@ sint32 Audio::copy_and_play_voice(const uint8* sound_data, uint32 len, int lvol,
 }
 
 sint32 Audio::copy_and_play_loop(const uint8* sound_data, uint32 len, int volume) {
-	if (!audio_enabled || !effects_enabled || !len) {
+	if (!audio_enabled || !effects_enabled || !len || !mixer) {
 		return -1;
 	}
 	auto data = std::make_unique<uint8[]>(len);
 	std::memcpy(data.get(), sound_data, len);
 	AudioSample* audio_sample = AudioSample::createAudioSample(std::move(data), len);
 	if (!audio_sample) {
+		missing_sfx("loose loop decode");
 		return -1;
 	}
 	volume          = (volume * sfx_volume) / 100;
@@ -551,6 +770,11 @@ bool Audio::start_music(int num, bool continuous, MyMidiPlayer::ForceType force,
 #ifdef DEBUG
 	cout << formatTicks() << "Audio subsystem request: Music start " << num << " in flex " << flex << endl;
 #endif
+	// Saves and scripts can also request the original ambient SFX tracks.
+	if (relit_sfx && flex == MAINMUS && (num == game_music(4) || num == game_music(5) || num == game_music(6)
+										 || num == game_music(7) || num == game_music(52))) {
+		return false;
+	}
 	if (audio_enabled && music_enabled && mixer && mixer->getMidiPlayer()) {
 		return mixer->getMidiPlayer()->start_music(num, music_looping == LoopingType::Never ? false : continuous, force, flex);
 	}
@@ -674,15 +898,17 @@ int Audio::play_sound_effect(int num, int volume, int balance, int repeat, int d
 	}
 
 #ifdef ENABLE_MIDISFX
-	string v;    // TODO: should make this check faster
-	config->value("config/audio/effects/midi", v, "no");
-	if (v != "no" && mixer && mixer->getMidiPlayer()) {
-		mixer->getMidiPlayer()->start_sound_effect(num);
-		return -1;
+	if (!relit_sfx && mixer && mixer->getMidiPlayer()) {
+		string v;
+		config->value("config/audio/effects/midi", v, "no");
+		if (v != "no") {
+			mixer->getMidiPlayer()->start_sound_effect(num);
+			return -1;
+		}
 	}
 #endif
 	// Where sort of sfx are we using????
-	if (sfx_file != nullptr) {    // Digital .wav's?
+	if (sfx_file || relit_sfx) {
 		return play_wave_sfx(num, volume, balance, repeat, distance);
 	}
 	return -1;
@@ -703,25 +929,44 @@ int Audio::play_wave_sfx(
 	cout << formatTicks() << "Audio subsystem request: Wave play " << num << " volume " << volume << " balance " << balance
 		 << " distance " << distance << endl;
 #endif
-	if (!effects_enabled || !sfx_file || !mixer) {
+	if (!effects_enabled || !mixer) {
 		return -1;    // no .wav sfx available
 	}
 
-	if (num < 0 || static_cast<unsigned>(num) >= sfx_file->number_of_objects()) {
-		cerr << "SFX " << num << " is out of range" << endl;
+	if (num < 0 || (relit_sfx && GAME_SI && num == 255)) {
+		return -1;    // Explicit no-sound markers.
+	}
+	if (relit_sfx && GAME_SI && num == 136) {
+		num = 117;    // Historical clock alias, beyond the SI table.
+	}
+	const int base = num >= island_base ? island_base : num >= action_base ? action_base : 0;
+	Flex* source = base == island_base ? island_file.get() : base ? action_file.get() : sfx_file.get();
+	auto label = [&]() {
+		const char* pack = base == island_base ? "siactions" : base ? "bgactions" : "base";
+		return string(pack) + "/" + std::to_string(num - base);
+	};
+	if (!source || static_cast<unsigned>(num - base) >= source->number_of_objects()) {
+		missing_sfx(label());
 		return -1;
 	}
-	AudioSample* wave = sfxs->request(sfx_file.get(), num);
+	AudioSample* wave = sfxs->request(source, num, base);
 	if (!wave) {
-		cerr << "Couldn't play sfx '" << num << "'" << endl;
+		missing_sfx(label() + " decode");
 		return -1;
 	}
 
 	volume = (volume * sfx_volume) / 100;
 
-	const int instance_id = mixer->playSample(wave, repeat, 0, true, AUDIO_DEF_PITCH, volume, volume);
+	const auto group       = action_groups.find(num);
+	const auto kind        = group == action_groups.end() ? SoundGroup::normal : group->second;
+	// Let a strike displace a footstep before stealing another attack.
+	const int priority = kind == SoundGroup::impact || kind == SoundGroup::spell ? 32
+						 : kind == SoundGroup::breath || kind == SoundGroup::swing ? 16 : 0;
+	const int instance_id = mixer->playSample(wave, repeat, priority, true, AUDIO_DEF_PITCH, volume, volume, kind);
 	if (instance_id < 0) {
-		CERR("No channel was available to play sfx '" << num << "'");
+		if (trace_sfx) {
+			cerr << "[Relit SFX] no channel " << label() << endl;
+		}
 		return -1;
 	}
 
@@ -730,8 +975,16 @@ int Audio::play_wave_sfx(
 	mixer->set2DPosition(instance_id, distance, balance);
 	mixer->setPaused(instance_id, false);
 
-	// Track active instance for this SFX
-	active_sfx_[num].push_back(instance_id);
+	if (trace_sfx) {
+		cout << "[Relit SFX] play " << label() << endl;
+	}
+	// Frequent cues such as the heartbeat may never be queried by
+	// is_sfx_playing(). Prune their completed handles periodically too.
+	auto& active = active_sfx_[num];
+	if (active.size() >= 16) {
+		is_sfx_playing(num);
+	}
+	active.push_back(instance_id);
 
 	return instance_id;
 }
@@ -811,6 +1064,48 @@ static int slow_sqrt(int i)
 }
 */
 
+// Positional effects use the centre of an object, which can be several
+// lifts above the floor (e.g. the museum cube on a table). Look for a roof
+// above the storey, not four lifts above the sound itself.
+static bool sound_indoors(Game_map* map, Tile_coord tile) {
+	tile.fixme();
+	Map_chunk* chunk = map->get_chunk_unsafe(tile.tx / c_tiles_per_chunk, tile.ty / c_tiles_per_chunk);
+	if (!chunk) {
+		return false;
+	}
+	const int x = tile.tx % c_tiles_per_chunk;
+	const int y = tile.ty % c_tiles_per_chunk;
+	if (chunk->has_dungeon() && chunk->is_dungeon(x, y) > tile.tz) {
+		return true;
+	}
+	const int floor = tile.tz / 5 * 5;
+	int       roof  = chunk->is_roof(x, y, floor);
+	while (roof >= 0 && roof < 31) {
+		tile.tz = roof;
+		const auto* cover = Game_object::find_blocking(tile);
+		// A wide actor can have its anchor just across a chunk boundary.
+		// find_blocking only searches the chunk containing the sound.
+		if (!cover && (x >= c_tiles_per_chunk - 2 || y >= c_tiles_per_chunk - 2)) {
+			Actor_vector nearby;
+			Game_object::find_nearby_actors(nearby, tile, c_any_shapenum, 2, 0x28);
+			for (const auto* actor : nearby) {
+				if (actor->blocks(tile)) {
+					cover = actor;
+					break;
+				}
+			}
+		}
+		if (!cover || !cover->as_actor()) {
+			// The collision map counts solid evergreen crowns as roofs too.
+			return !cover || Hd_object_table::get().material(cover->get_shapenum(), cover->get_framenum()) != Gbuf::Forest;
+		}
+		// A five-lift cyclops blocks its own sound at floor + 4. Look
+		// above the creature in case there really is a roof over it.
+		roof = chunk->get_lowest_blocked(cover->get_lift() + cover->get_info().get_3d_height(), x, y);
+	}
+	return false;
+}
+
 void Audio::get_2d_position_for_tile(const Tile_coord& tile, int& distance, int& balance) {
 	distance = 0;
 	balance  = 0;
@@ -834,6 +1129,16 @@ void Audio::get_2d_position_for_tile(const Tile_coord& tile, int& distance, int&
 		distance += apos.tz * SOUND_HEIGHT_FALLOFF;
 		if (distance > 256) {
 			distance = 256;
+		}
+	}
+
+	// The mixer multiplies by (256 - distance) / 256. Leave a quarter
+	// of that gain through an exterior wall, retaining stereo direction.
+	// This runs on both start and position updates, including object loops.
+	if (Game::get_game_type() == BLACK_GATE && Game::get_modtitle().empty() && gwin->get_map()) {
+		const auto listener = gwin->get_camera_actor()->get_tile();
+		if (sound_indoors(gwin->get_map(), listener) != sound_indoors(gwin->get_map(), tile)) {
+			distance = 256 - (256 - distance + 2) / 4;
 		}
 	}
 

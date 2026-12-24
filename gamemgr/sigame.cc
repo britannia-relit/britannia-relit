@@ -23,6 +23,7 @@
 #include "sigame.h"
 
 #include "Audio.h"
+#include "relit_sounds.h"
 #include "Configuration.h"
 #include "common_types.h"
 #include "data/exult_flx.h"
@@ -356,15 +357,20 @@ void SI_Game::play_intro() {
 		}
 
 		size_t                      size;
-		unique_ptr<unsigned char[]> buffer;
-		// Thunder, note we use the buffer again later so it's not freed here
-		// this is not speech so removing this check
-		// if (speech)
-		{
+		auto thunder = [&]() {
+			if (audio->using_relit_sfx()) {
+				if (!Relit_sounds::play("thunder")) {
+					audio->play_sound_effect(Audio::game_sfx(62));
+				}
+				return;
+			}
 			const U7multiobject voc_thunder(INTRO_DAT, PATCH_INTRO, 15);
-			buffer = voc_thunder.retrieve(size);
-			audio->copy_and_play_sfx(buffer.get() + 8, size - 8, false);
-		}
+			auto buffer = voc_thunder.retrieve(size);
+			if (buffer && size > 8) {
+				audio->copy_and_play_sfx(buffer.get() + 8, size - 8, false);
+			}
+		};
+		thunder();
 
 		playfli fli1 = select_fli(1, EXULT_SI_FLX_EXT_INTRO_CASTLE_FLC);
 		fli1.info();
@@ -428,10 +434,8 @@ void SI_Game::play_intro() {
 				}
 			}
 
-			// Thunder again, we free the buffer here
-			if (/* speech &&*/ j == 5) {
-				audio->copy_and_play_sfx(buffer.get() + 8, size - 8, false);
-				buffer.reset();
+			if (j == 5) {
+				thunder();
 			}
 
 			prev = num;

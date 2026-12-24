@@ -120,6 +120,9 @@ namespace Gbuf {
 	constexpr uint8 Dusted = 0x80;
 	// In the material byte: snow lies thick on it (pines).
 	constexpr uint8 Laden = 0x40;
+	// On solid, polished and roof surfaces this bit instead marks normals
+	// already derived from the artwork, so the shader skips its second bump.
+	constexpr uint8 Mapped = 0x40;
 	// On Person only, snow never settles. Reuse those two material bits
 	// for the party and the separate sprite drawn in the hand.
 	constexpr uint8 Party = 0x80;
@@ -151,6 +154,10 @@ struct Gbuf_stamp {
 	int   xa = 0, xb = 0, ya = 0, yb = 0, za = 0, zb = 0;
 	uint8 flags    = 0;
 	uint8 material = Gbuf::Solid;
+	// Upright sprites whose visible surface doesn't follow the box faces.
+	enum Profile : uint8 { Standard, Crown, Post, Thin_post, Board_east, Board_south };
+	Profile profile      = Standard;
+	uint8   board_height = 0;
 	// How far (in world units) the box's edges are rounded off.  Large values
 	// make the whole object a smooth, rounded volume.
 	float bevel = 2;
@@ -364,6 +371,49 @@ struct Gbuf_stamp {
 		}
 	}
 
+	// The upright axis projects along (-1,-1). Across it, the difference
+	// of the two screen coordinates is independent of height. Use that
+	// distance to turn the normal continuously from south to east. Using
+	// the nearest box face here put a diagonal ridge down every trunk.
+	static uint32 tree_normal(int dx, int dy, float inv) {
+		const float height = std::clamp(0.5f * (dx + dy) * inv, 0.0f, 1.0f);
+		const float lower  = std::max(0.0f, 1.0f - 2.0f * height);
+		// The crown narrows smoothly into the trunk. Keep a little upward
+		// tilt at the base, even at the sides of spreading roots.
+		const float side  = (dy - dx) * inv * (1.2f + 2.0f * lower * lower);
+		const float front = 0.9f - height;
+		return Gbuf::pack_normal(front + side, front - side, 0.22f + 1.6f * height * height);
+	}
+
+	// A sign is assembled from separate sprites. The writing is on a
+	// vertical board, even where it sticks out beyond the post's tile.
+	// Keep the shadow span thin and bevel just the board's upper lip.
+	void stamp_sign(uint32* g, uint32* nrm, int x, int y, int n) const {
+		const int dy = yb - 1 - y - za;
+		for (int i = 0; i < n; ++i) {
+			const int dx = xb - 1 - (x + i) - za;
+			const uint32 bits = dx + dy + 2 + 2 * za >= glow_min_e ? (uint32(glow) << 16) | (uint32(glow_kind) << 24) : 0;
+			if (profile == Board_east || profile == Board_south) {
+				const bool  east = profile == Board_east;
+				const int   h    = std::clamp(east ? dx : dy, 0, int(board_height));
+				const float lip  = h == board_height ? 1.0f : 0.0f;
+				g[i]   = Gbuf::pack(za + h, za + std::max(0, h - 1), flags | (east ? Gbuf::Face_east : Gbuf::Face_south), material);
+				nrm[i] = Gbuf::pack_normal(east, !east, lip) | bits;
+			} else {
+				// Intersect the ray with a cylinder. The thicker post's
+				// centre is one pixel west of the diagonal through its foot.
+				const float radius = profile == Thin_post ? 1.75f : 2.75f;
+				const float across = std::clamp(float(dy - dx + (profile == Post)), -radius, radius);
+				const float along  = std::sqrt(radius * radius - across * across);
+				const float mid    = 0.5f * (dx + dy - 5);
+				const int front = std::clamp(za + int(std::lround(mid + 0.5f * along)), za, zb);
+				const int back  = std::clamp(za + int(std::lround(mid - 0.5f * along)), za, front);
+				g[i]   = Gbuf::pack(front, back, flags | (across > 0 ? Gbuf::Face_east : Gbuf::Face_south), material);
+				nrm[i] = Gbuf::pack_normal(along + across, along - across, mid > zb - za ? radius * 2 : 0.0f) | bits;
+			}
+		}
+	}
+
 	// Record 'n' pixels starting at screen (x, y) into the surface plane 'g'
 	// and normal plane 'nrm' (each pointing at the pixel for (x, y)).
 	void stamp(uint32* g, uint32* nrm, int x, int y, int n) const {
@@ -374,6 +424,10 @@ struct Gbuf_stamp {
 		}
 		if (ramp != 0 && zb > za && xb > xa && yb > ya) {
 			stamp_ramp(g, nrm, x, y, n);
+			return;
+		}
+		if (profile != Standard && profile != Crown) {
+			stamp_sign(g, nrm, x, y, n);
 			return;
 		}
 		const int   ts  = yb - y;    // Ray leaves through the south face.
@@ -428,6 +482,12 @@ struct Gbuf_stamp {
 				continue;
 			}
 			g[i] = Gbuf::pack(tf, tb, flags | face, material);
+
+			// Retain the tree's shadow volume, material, and any glow.
+			if (profile == Crown) {
+				nrm[i] = tree_normal(xb - 1 - sx - za, ts - 1 - za, inv) | glow_bits;
+				continue;
+			}
 
 			// Normal: blend the faces the surface point is near, so edges are
 			// rounded off over 'bevel' units.

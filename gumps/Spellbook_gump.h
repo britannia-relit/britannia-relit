@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "Gump.h"
 
+class Actor;
 class Spellbook_object;
 class Bookmark_button;
 
@@ -53,7 +54,7 @@ class Spellbook_gump : public Spelltype_gump {
 	short avail[9 * 8];     // For each spell, # which the
 	//   available reagents make possible.
 	Spellbook_object* book;          // Book this shows.
-	Game_object*      book_owner;    // Top-owner of book.
+	Actor* caster() const;
 	// Page turners:
 	Gump_button *    leftpage, *rightpage;
 	Bookmark_button* bookmark;

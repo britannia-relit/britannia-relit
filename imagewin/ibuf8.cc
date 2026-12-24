@@ -25,6 +25,8 @@
 #endif
 
 #include "ibuf8.h"
+#include "relief/sprite-depth.h"
+#include "relief/creature-depth.h"
 
 #include "common_types.h"
 #include "endianio.h"
@@ -184,11 +186,46 @@ void Image_buffer8::fill8(unsigned char pix, int srcw, int srch, int destx, int 
 	}
 }
 
+// Only refine sprite writes. Fills, terrain strips and overlays keep their
+// existing stamps. Transparent effects may preserve the surface beneath.
+template <class Stamp>
+static auto sprite_writer(const Gbuf_stamp& stamp, uint32* surface, uint32* normals, int pitch, Stamp write) {
+	return [=, &stamp](int x, int y, int n) {
+		if (!surface || n <= 0 || relit::painted_pose.decal) {
+			return;
+		}
+		const auto& pose = relit::painted_pose;
+		if (pose.map && pose.map->support_kind != relit::Relief::None) {
+			// Sample the wall or floor depth from before the sprite write.
+			// Bound the scratch space even for oversized replacement art.
+			uint32 support[64];
+			while (n > 0) {
+				const int span = std::min(n, 64);
+				const int at = y * pitch + x;
+				std::copy_n(surface + at, span, support);
+				write(x, y, span);
+				pose.stamp(stamp, surface + at, normals + at, x, y, span, support);
+				x += span;
+				n -= span;
+			}
+			return;
+		}
+		write(x, y, n);
+		const int offset = y * pitch + x;
+		if (!relit::painted_pose.stamp(stamp, surface + offset, normals + offset, x, y, n)) {
+			relit::sprite_depth(stamp, surface + offset, x, y, n);
+		}
+	};
+}
+
 /*
  *  Fill a line with a given 8-bit value.
  */
 
 void Image_buffer8::fill_hline8(unsigned char pix, int srcw, int destx, int desty) {
+	auto sprite_span = sprite_writer(gstamp, gbits, nbits, line_width, [this](int x, int y, int n) {
+		gspan(x, y, n);
+	});
 	int srcx = 0;
 	// Constrain to window's space.
 	if (!clip_x(srcx, srcw, destx, desty)) {
@@ -196,7 +233,7 @@ void Image_buffer8::fill_hline8(unsigned char pix, int srcw, int destx, int dest
 	}
 	unsigned char* pixels = bits + desty * line_width + destx;
 	std::memset(pixels, pix, srcw);
-	gspan(destx, desty, srcw);
+	sprite_span(destx, desty, srcw);
 }
 
 // this function is used to clip a line so dimension 0 is clipped to range
@@ -436,6 +473,9 @@ void Image_buffer8::copy_hline_translucent8(
 												   //   (last_translucent -
 												   //    first_translucent + 1).
 ) {
+	auto sprite_span = sprite_writer(gstamp, gbits, nbits, line_width, [this](int x, int y, int n) {
+		gspan(x, y, n);
+	});
 	int srcx = 0;
 	// Constrain to window's space.
 	if (!clip_x(srcx, srcw, destx, desty)) {
@@ -450,9 +490,13 @@ void Image_buffer8::copy_hline_translucent8(
 			// Use table to shift existing pixel.  (It keeps the surface
 			// data of whatever is behind it.)
 			c = xforms[c - first_translucent][*to];
-			gpane(destx + i, desty, 1);
+			if (relit::painted_pose.spectral) {
+				sprite_span(destx + i, desty, 1);
+			} else {
+				gpane(destx + i, desty, 1);
+			}
 		} else {
-			gspan(destx + i, desty, 1);
+			sprite_span(destx + i, desty, 1);
 		}
 		Write1(to, c);
 	}
@@ -474,7 +518,14 @@ void Image_buffer8::fill_hline_translucent8(
 		return;
 	}
 	unsigned char* pixels = bits + desty * line_width + destx;
-	gpane(destx, desty, srcw);
+	auto           sprite_span = sprite_writer(gstamp, gbits, nbits, line_width, [this](int x, int y, int n) {
+		gspan(x, y, n);
+	});
+	if (relit::painted_pose.spectral) {
+		sprite_span(destx, desty, srcw);
+	} else {
+		gpane(destx, desty, srcw);
+	}
 	while (srcw--) {
 		*pixels = xform[*pixels];
 		pixels++;
@@ -542,6 +593,9 @@ void Image_buffer8::copy_transparent8(
 
 // Slightly Optimized RLE Painter
 void Image_buffer8::paint_rle(int xoff, int yoff, const unsigned char* inptr) {
+	auto         sprite_span = sprite_writer(gstamp, gbits, nbits, line_width, [this](int x, int y, int n) {
+		gspan(x, y, n);
+	});
 	const uint8* in = inptr;
 	int          scanlen;
 	const int    right  = clipx + clipw;
@@ -579,7 +633,7 @@ void Image_buffer8::paint_rle(int xoff, int yoff, const unsigned char* inptr) {
 
 				// Is there anything to put on the screen?
 				if (skip < scanlen) {
-					gspan(scanx, scany, scanlen - skip);
+					sprite_span(scanx, scany, scanlen - skip);
 					unsigned char*       dest = bits + scany * line_width + scanx;
 					const unsigned char* end  = in + scanlen - skip;
 					while (in < end) {
@@ -620,7 +674,7 @@ void Image_buffer8::paint_rle(int xoff, int yoff, const unsigned char* inptr) {
 
 						// Is there anything to put on the screen?
 						if (skip < bcnt) {
-							gspan(scanx, scany, bcnt - skip);
+							sprite_span(scanx, scany, bcnt - skip);
 							const unsigned char col = Read1(in);
 							unsigned char*      end = dest + bcnt - skip;
 							while (dest < end) {
@@ -660,7 +714,7 @@ void Image_buffer8::paint_rle(int xoff, int yoff, const unsigned char* inptr) {
 
 						// Is there anything to put on the screen?
 						if (skip < bcnt) {
-							gspan(scanx, scany, bcnt - skip);
+							sprite_span(scanx, scany, bcnt - skip);
 							unsigned char* end = dest + bcnt - skip;
 							while (dest < end) {
 								Write1(dest, Read1(in));
@@ -701,6 +755,9 @@ void Image_buffer8::paint_rle(int xoff, int yoff, const unsigned char* inptr) {
 
 // Slightly Optimized RLE Painter
 void Image_buffer8::paint_rle_remapped(int xoff, int yoff, const unsigned char* inptr, const unsigned char*& trans) {
+	auto         sprite_span = sprite_writer(gstamp, gbits, nbits, line_width, [this](int x, int y, int n) {
+		gspan(x, y, n);
+	});
 	const uint8* in = inptr;
 	int          scanlen;
 	const int    right  = clipx + clipw;
@@ -738,7 +795,7 @@ void Image_buffer8::paint_rle_remapped(int xoff, int yoff, const unsigned char* 
 
 				// Is there anything to put on the screen?
 				if (skip < scanlen) {
-					gspan(scanx, scany, scanlen - skip);
+					sprite_span(scanx, scany, scanlen - skip);
 					unsigned char*       dest = bits + scany * line_width + scanx;
 					const unsigned char* end  = in + scanlen - skip;
 					while (in < end) {
@@ -779,7 +836,7 @@ void Image_buffer8::paint_rle_remapped(int xoff, int yoff, const unsigned char* 
 
 						// Is there anything to put on the screen?
 						if (skip < bcnt) {
-							gspan(scanx, scany, bcnt - skip);
+							sprite_span(scanx, scany, bcnt - skip);
 							const unsigned char col = Read1(in);
 							unsigned char*      end = dest + bcnt - skip;
 							while (dest < end) {
@@ -819,7 +876,7 @@ void Image_buffer8::paint_rle_remapped(int xoff, int yoff, const unsigned char* 
 
 						// Is there anything to put on the screen?
 						if (skip < bcnt) {
-							gspan(scanx, scany, bcnt - skip);
+							sprite_span(scanx, scany, bcnt - skip);
 							unsigned char* end = dest + bcnt - skip;
 							while (dest < end) {
 								Write1(dest, trans[Read1(in)]);

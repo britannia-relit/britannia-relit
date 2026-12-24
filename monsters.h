@@ -31,6 +31,9 @@ class Monster_actor;
  *  than humans.
  */
 class Monster_actor : public Npc_actor {
+	friend class Game_window;
+	int save_index = -1;    // Record in the current MONSNPCS file, independent of list order.
+
 	static Game_object_shared in_world;    // All monsters in the world.
 										   // Links for 'in_world' list.
 	Game_object_shared next_monster;
@@ -48,6 +51,10 @@ public:
 	static Game_object_shared create(
 			int shnum, Tile_coord pos, int sched = -1, int align = static_cast<int>(Actor::neutral), bool temporary = true,
 			bool equipment = true);
+
+	int get_save_index() const {
+		return save_index;
+	}
 
 	// Methods to retrieve them all:
 	static Monster_actor* get_first_in_world() {

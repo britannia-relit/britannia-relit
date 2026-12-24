@@ -28,6 +28,8 @@ class Missile_launcher;
 #include "ignore_unused_variable_warning.h"
 #include "iregobjs.h"
 
+#include <array>
+
 using Egg_object_shared = std::shared_ptr<Egg_object>;
 
 /*
@@ -57,7 +59,7 @@ protected:
 	unsigned char  criteria : 3;           // How it's activated.  See below.
 	unsigned       distance : 6;           // Distance for activation (0-31).
 	unsigned       flags    : 4;           // Formed from below flags.
-	unsigned short data1, data2, data3;    // More data, dep. on type.
+	unsigned short data1, data2, data3 = 0;    // More data, dep. on type.
 	TileRect       area;                   // Active area.
 	unsigned char  solid_area;             // 1 if area is solid, 0 if outline.
 	Animator*      animator;               // Controls animation.
@@ -153,6 +155,11 @@ public:
 
 	int get_probability() const {
 		return probability;
+	}
+
+	// Class-specific IREG parameters for read-only inspection.
+	std::array<int, 3> get_egg_data() const {
+		return {data1, data2, data3};
 	}
 
 	// Monster eggs: what they spawn (for listings).

@@ -60,6 +60,7 @@ enum Pixel_colors {
 	CHARMED_PIXEL,
 	HIT_PIXEL,
 	PARALYZE_PIXEL,
+	DEFLECT_PIXEL,
 	NPIXCOLORS,
 	MAGICCYCLE_PIXEL   = -226,    // Cyan-white palette cycle
 	FIRECYCLE_PIXEL    = -236,    // Yellow-Red palete Cycle

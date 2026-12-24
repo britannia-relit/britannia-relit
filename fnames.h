@@ -225,5 +225,6 @@
 #define SFX_MIDIFILE   "midisfx.flx"
 // Britannia Relit's own effects for the Black Gate (no 1992 sounds in it).
 #define SFX_RELIT_BG   "relitsfx.flx"
+#define SFX_RELIT_SI   "relitsfxsi.flx"
 
 #endif

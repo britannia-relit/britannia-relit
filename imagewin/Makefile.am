@@ -9,6 +9,33 @@ noinst_LTLIBRARIES = libimagewin.la
 
 libimagewin_la_SOURCES = \
 	gbuffer.h \
+	relief/canopy.h \
+	relief/crown.h \
+	relief/creature-depth.h \
+	relief/creature-frame.h \
+	relief/effect-depth.h \
+	relief/furniture-depth.h \
+	relief/garden-depth.h \
+	relief/giant-map.h \
+	relief/giant-tree.h \
+	relief/ground-relief.h \
+	relief/mountain-depth.h \
+	relief/natural-depth.h \
+	relief/paving.h \
+	relief/rook-art.h \
+	relief/rook-habitats.h \
+	relief/prop-depth.h \
+	relief/rook-depth.h \
+	relief/rook-site.h \
+	relief/scenery-depth.h \
+	relief/soil.h \
+	relief/surface-normal.h \
+	relief/sprite-depth.h \
+	relief/armour-depth.h \
+	relief/fire-depth.h \
+	relief/remains-depth.h \
+	relief/weapon-depth.h \
+	relief/vehicle-depth.h \
 	ibuf8.cc \
 	ibuf8.h \
 	imagebuf.cc \
@@ -20,10 +47,13 @@ if BUILD_EXULT
 libimagewin_la_SOURCES += \
 	imagewin.cc \
 	imagewin.h \
+	rgbd_export.h \
 	colorlut.cc \
 	colorlut.h \
 	lightrender.cc \
 	lightrender.h \
+	rooflighting.cc \
+	rooflighting.h \
 	screenframe.cc \
 	screenframe.h \
 	shaders/air.frag.spv.h \
@@ -77,6 +107,17 @@ libimagewin_la_SOURCES += \
 	scale_xbr.cc \
 	scale_xbr.h
 
+check_PROGRAMS = rooflighting_test gbuffer_test relief_test
+relief_test_SOURCES = relief_test.cc
+gbuffer_test_SOURCES = gbuffer_test.cc
+rooflighting_test_SOURCES = rooflighting_test.cc
+rooflighting_test_LDADD = libimagewin.la
+
+check-local: rooflighting_test$(EXEEXT) gbuffer_test$(EXEEXT) relief_test$(EXEEXT)
+	./relief_test$(EXEEXT)
+	./gbuffer_test$(EXEEXT)
+	./rooflighting_test$(EXEEXT)
+
 if BUILD_MSL_SHADERS
 # The shaders in Metal, for macOS: made from the SPIR-V while building.
 MSL_SHADERS = \
@@ -127,6 +168,8 @@ EXTRA_DIST = \
 	shaders/crt.frag \
 	shaders/frame.glsl \
 	shaders/land.glsl \
+	shaders/powder.glsl \
+	shaders/verge.glsl \
 	shaders/depth.frag \
 	shaders/glow.frag \
 	shaders/lighting.frag \

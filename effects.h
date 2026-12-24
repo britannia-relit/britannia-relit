@@ -74,7 +74,7 @@ public:
 	void remove_weather_effects(int dist = 0);
 	void remove_usecode_lightning();
 	int  get_weather();                  // Get # of last weather added.
-	bool has_active_sprites() const;     // Any sprite anims playing?
+	bool can_wait_for_sprites() const;   // Finite animations able to advance during dialogue.
 	void set_sprites_always(bool tf);    // Set/clear 'always' on sprites.
 	// Draw all sprites/proj./weather.  Explosions and the like go into
 	// 'layer' if given (the lighting's effects layer).
@@ -110,7 +110,7 @@ public:
 		return false;
 	}
 
-	virtual bool is_sprite() const {
+	virtual bool is_finite_sprite() const {
 		return false;
 	}
 
@@ -170,6 +170,7 @@ protected:
 	int              deltax, deltay;    // Add to xoff, yoff on each frame.
 	int              reps;              // Repetitions, or -1, -2, or -3.
 	void             add_dirty(int frnum);
+	void             advance_frame(unsigned long curtime, uintptr udata, int delay);
 
 	bool pause_while_faded(unsigned long time, uintptr udata);
 
@@ -181,8 +182,8 @@ public:
 	// Render.
 	void paint() override;
 
-	bool is_sprite() const override {
-		return true;
+	bool is_finite_sprite() const override {
+		return reps != -2;    // An indefinite loop cannot finish while the camera is stationary.
 	}
 
 	bool on_effects_layer() const override {
@@ -224,7 +225,9 @@ class Projectile_effect : public Special_effect {
 	Tile_coord       pos;                 // Current position.
 	bool             return_path;         // Returning a boomerang.
 	bool             no_blocking;         // Don't get blocked by things.
+	bool             physical_shot = false;    // An ordinary aimed shot keeps its original trajectory.
 	bool             skip_render;         // For delayed blast.
+	bool             impact_frame = false;    // Only the last image remains, damage is resolved.
 	// Add dirty rectangle.
 	int  speed;     // Missile speed.
 	int  attval;    // Attack value of projectile.
@@ -486,8 +489,10 @@ public:
 class Earthquake : public Time_sensitive {
 	int len;    // From Usecode intrinsic.
 	int i;      // Current index.
+	bool play_sound;
+
 public:
-	Earthquake(int l) : len(l), i(0) {}
+	explicit Earthquake(int l, bool sound = true) : len(l), i(0), play_sound(sound) {}
 
 	// Execute when due.
 	void handle_event(unsigned long curtime, uintptr udata) override;

@@ -83,7 +83,7 @@ EXULT_FONTS_SERIF_VGA_OBJECTS = \
 	fonts/navfonton.shp
 
 EXULT_SHORTCUTBAR_VGA_OBJECTS = \
-	shortcutbar.in
+	shortcutbar.in \
 	sb_combat.shp \
 	sb_disk.shp \
 	sb_jawbone.shp \
@@ -270,7 +270,7 @@ EXULT_BG_MR_FACES_VGA =
 endif
 
 flex_DATA =  \
-		$(EXULT_FLX) $(EXULT_BG_FLX) $(EXULT_SI_FLX) $(EXULT_FONTS_ORIGINAL_VGA) $(EXULT_FONTS_SERIF_VGA) $(EXULT_SHORTCUTBAR_VGA) midisfx.flx relitsfx.flx hd_lights.txt respawn.txt \
+		$(EXULT_FLX) $(EXULT_BG_FLX) $(EXULT_SI_FLX) $(EXULT_FONTS_ORIGINAL_VGA) $(EXULT_FONTS_SERIF_VGA) $(EXULT_SHORTCUTBAR_VGA) midisfx.flx relitsfx.flx relitsfxsi.flx bgactions.flx siactions.flx hd_lights.txt respawn.txt townsfolk.txt \
 		LiberationSans-Regular.ttf LiberationSans-Bold.ttf LiberationSerif-Regular.ttf Liberation-LICENSE.txt
 
 # Framed full screen: the titles round the picture (imagewin/screenframe.h),
@@ -326,14 +326,82 @@ relit_sounds_DATA = \
 	relit_sounds/bedroll_0.ogg \
 	relit_sounds/bedroll_1.ogg \
 	relit_sounds/bedroll_2.ogg \
+	relit_sounds/bg_step_grass_0.ogg \
+	relit_sounds/bg_step_grass_1.ogg \
+	relit_sounds/bg_step_grass_2.ogg \
+	relit_sounds/bg_step_mud_0.ogg \
+	relit_sounds/bg_step_mud_1.ogg \
+	relit_sounds/bg_step_mud_2.ogg \
+	relit_sounds/bg_step_sand_0.ogg \
+	relit_sounds/bg_step_sand_1.ogg \
+	relit_sounds/bg_step_sand_2.ogg \
+	relit_sounds/bg_step_snow_0.ogg \
+	relit_sounds/bg_step_snow_1.ogg \
+	relit_sounds/bg_step_snow_2.ogg \
+	relit_sounds/bird_flutter_0.ogg \
+	relit_sounds/bird_flutter_1.ogg \
+	relit_sounds/bird_flutter_2.ogg \
+	relit_sounds/parrot_cry_0.ogg \
+	relit_sounds/parrot_cry_1.ogg \
+	relit_sounds/parrot_cry_2.ogg \
+	relit_sounds/bird_forest_0.ogg \
+	relit_sounds/bird_forest_1.ogg \
+	relit_sounds/bird_forest_2.ogg \
+	relit_sounds/bird_forest_3.ogg \
+	relit_sounds/bird_forest_4.ogg \
+	relit_sounds/bird_forest_5.ogg \
+	relit_sounds/cave_air_0.ogg \
+	relit_sounds/cave_drop_0.ogg \
+	relit_sounds/cave_drop_1.ogg \
+	relit_sounds/cave_drop_2.ogg \
+	relit_sounds/cow_moo_0.ogg \
+	relit_sounds/cow_moo_1.ogg \
+	relit_sounds/cow_moo_2.ogg \
+	relit_sounds/sheep_bleat_0.ogg \
+	relit_sounds/sheep_bleat_1.ogg \
+	relit_sounds/sheep_bleat_2.ogg \
+	relit_sounds/horse_whinny_0.ogg \
+	relit_sounds/horse_whinny_1.ogg \
+	relit_sounds/horse_whinny_2.ogg \
+	relit_sounds/snake_strike_0.ogg \
+	relit_sounds/snake_strike_1.ogg \
+	relit_sounds/snake_strike_2.ogg \
 	relit_sounds/carpet_0.ogg \
 	relit_sounds/carpet_1.ogg \
 	relit_sounds/dawn_0.ogg \
 	relit_sounds/dawn_1.ogg \
 	relit_sounds/dawn_2.ogg \
+	relit_sounds/dune_wind_0.ogg \
+	relit_sounds/cat_scuffle_0.ogg \
+	relit_sounds/cat_scuffle_1.ogg \
+	relit_sounds/cat_scuffle_2.ogg \
+	relit_sounds/dog_bark_0.ogg \
+	relit_sounds/dog_bark_1.ogg \
+	relit_sounds/dog_bark_2.ogg \
+	relit_sounds/dog_pain_0.ogg \
+	relit_sounds/dog_pain_1.ogg \
+	relit_sounds/dog_pain_2.ogg \
+	relit_sounds/dragon_jet_0.ogg \
+	relit_sounds/dragon_jet_1.ogg \
+	relit_sounds/dragon_jet_2.ogg \
+	relit_sounds/forest_night_0.ogg \
+	relit_sounds/britannia_day_0.ogg \
+	relit_sounds/britannia_night_0.ogg \
+	relit_sounds/skara_day_0.ogg \
+	relit_sounds/skara_night_0.ogg \
+	relit_sounds/frog_ribbit_0.ogg \
+	relit_sounds/frog_ribbit_1.ogg \
+	relit_sounds/frog_ribbit_2.ogg \
+	relit_sounds/owl_call_0.ogg \
+	relit_sounds/owl_call_1.ogg \
+	relit_sounds/owl_call_2.ogg \
+	relit_sounds/owl_call_3.ogg \
 	relit_sounds/pause_0.ogg \
 	relit_sounds/pause_1.ogg \
 	relit_sounds/pause_2.ogg \
+	relit_sounds/rat_squeak_0.ogg \
+	relit_sounds/rat_squeak_1.ogg \
+	relit_sounds/rat_squeak_2.ogg \
 	relit_sounds/resume_0.ogg \
 	relit_sounds/resume_1.ogg \
 	relit_sounds/ship_0.ogg \
@@ -388,7 +456,10 @@ relit_sounds_DATA = \
 	relit_sounds/thunder_3.ogg \
 	relit_sounds/thunder_4.ogg \
 	relit_sounds/timelapse_0.ogg \
-	relit_sounds/timelapse_1.ogg
+	relit_sounds/timelapse_1.ogg \
+	relit_sounds/wolf_howl_0.ogg \
+	relit_sounds/wolf_howl_1.ogg \
+	relit_sounds/wolf_howl_2.ogg
 
 if BUILD_STUDIO
 estudionew_DATA = $(ESTUDIO_NEW_FILES)
@@ -399,13 +470,13 @@ endif
 CLEANFILES = exult.flx exult_bg.flx exult_si.flx bg/bg_paperdol.vga bg/bg_mr_faces.vga bg/introsfx_mt32.flx bg/introsfx_mt.flx fonts_original.vga fonts_serif.vga shortcutbar.vga *~
 
 EXTRA_DIST = flx.in $(EXULT_FLX_OBJECTS) $(EXULT_BG_FLX_OBJECTS) \
-	$(EXULT_SI_FLX_OBJECTS) $(ESTUDIO_NEW_FILES) midisfx.flx relitsfx.flx \
+	$(EXULT_SI_FLX_OBJECTS) $(ESTUDIO_NEW_FILES) midisfx.flx relitsfx.flx relitsfxsi.flx bgactions.flx siactions.flx \
 	$(EXULT_BG_INTROSFX_MT32_OBJECTS) $(EXULT_BG_INTROSFX_SB_OBJECTS) \
-	exultmsg.txt bginclude.uc marketpl.mid myusecode.uc hd_lights.txt respawn.txt $(luts_DATA) $(frame_DATA) $(relit_sounds_DATA) $(relit_ambient_DATA) \
+	exultmsg.txt bginclude.uc marketpl.mid myusecode.uc hd_lights.txt respawn.txt townsfolk.txt $(luts_DATA) $(frame_DATA) $(relit_sounds_DATA) $(relit_ambient_DATA) \
 	LiberationSans-Regular.ttf LiberationSans-Bold.ttf LiberationSerif-Regular.ttf Liberation-LICENSE.txt \
 	$(EXULT_BG_PAPERDOL_VGA_OBJECTS) $(EXULT_BG_MR_FACES_VGA_OBJECTS) \
 	$(EXULT_FONTS_ORIGINAL_VGA_OBJECTS) $(EXULT_FONTS_SERIF_VGA_OBJECTS) \
-	$(EXULT_SHORTCUTBAR_VGA)
+	$(EXULT_SHORTCUTBAR_VGA_OBJECTS)
 
 if CROSS_COMPILING
 expack = $(EXPACK_PROG)
@@ -460,5 +531,9 @@ bg/introsfx_mt32_flx.h: bg/introsfx_mt32.flx
 
 bg/introsfx_sb_flx.h: bg/introsfx_sb.flx
 
+# Only copy the prebuilt sound archives. A previous in-tree build
+# can leave stale exult*.flx files alongside them.
 all-local: exult.flx exult_bg.flx exult_si.flx
-	-cp -fR $(srcdir)/*.flx $(builddir) 2>/dev/null
+	if test "$(srcdir)" != "$(builddir)"; then \
+		cp "$(srcdir)/midisfx.flx" "$(srcdir)/relitsfx.flx" "$(srcdir)/relitsfxsi.flx" "$(srcdir)/bgactions.flx" "$(srcdir)/siactions.flx" "$(builddir)/"; \
+	fi

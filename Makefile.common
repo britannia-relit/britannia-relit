@@ -40,6 +40,9 @@ MAIN_OBJS:=actions.o \
 	playscene.o \
 	readnpcs.o \
 	respawn.o \
+	townsfolk.o \
+	worldpeople.o \
+	worldeditor.o \
 	treelayer.o \
 	schedule.o \
 	shapeid.o \
@@ -218,6 +221,7 @@ IMAGEWIN_OBJS:=\
 	imagewin/imagewin.o \
 	imagewin/iwin8.o \
 	imagewin/lightrender.o \
+	imagewin/rooflighting.o \
 	imagewin/screenframe.o \
 	imagewin/save_screenshot.o \
 	imagewin/scale_2x.o \

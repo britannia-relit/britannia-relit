@@ -39,6 +39,7 @@
 #include "u7drag.h"
 #include "utils.h"
 #include "vgafile.h"
+#include "worldassets.h"
 
 #include <fstream>
 #include <memory>
@@ -169,6 +170,8 @@ void Shape_manager::load() {
 	special_pixels[CHARMED_PIXEL] = pal.find_color(30, 40, 63);
 	// Red for hit in battle.
 	special_pixels[HIT_PIXEL] = pal.find_color(63, 4, 4);
+	// Cool silver for an armor deflection. Protection is warm white.
+	special_pixels[DEFLECT_PIXEL] = pal.find_color(44, 55, 62);
 	// Purple for paralyze.
 	special_pixels[PARALYZE_PIXEL] = pal.find_color(49, 27, 49);
 	// Black for ShortcutBar_gump
@@ -279,6 +282,9 @@ void Shape_manager::load() {
 	}
 
 	read_shape_info();
+	if (GAME_BG && SDL_getenv("RELIT_LAYER_BASE")) {
+		World_assets::attach(shapes, *Shapeinfo_lookup::GetImportedSkins());
+	}
 
 	// Load fonts from config-selected source
 	std::string font_config;

@@ -34,6 +34,7 @@
 
 #include "AdvancedOptions_gump.h"
 #include "Audio.h"
+#include "relit_sounds.h"
 #include "AudioMixer.h"
 #include "AudioOptions_gump.h"
 #include "Configuration.h"
@@ -585,11 +586,12 @@ AudioOptions_gump::AudioOptions_gump() : Modal_gump(nullptr, -1) {
 
 	const Exult_Game  game  = Game::get_game_type();
 	const std::string title = Game::get_gametitle();
-	have_config_pack        = Audio::have_config_sfx(title, &configpack);
+	const bool relit_only = Relit_sounds::supported_game();
+	have_config_pack        = !relit_only && Audio::have_config_sfx(title, &configpack);
 	have_relit_pack         = Audio::have_relit_sfx(game, &relitpack);
-	have_roland_pack        = Audio::have_roland_sfx(game, &rolandpack);
-	have_blaster_pack       = Audio::have_sblaster_sfx(game, &blasterpack);
-	have_midi_pack          = Audio::have_midi_sfx(&midipack);
+	have_roland_pack        = !relit_only && Audio::have_roland_sfx(game, &rolandpack);
+	have_blaster_pack       = !relit_only && Audio::have_sblaster_sfx(game, &blasterpack);
+	have_midi_pack          = !relit_only && Audio::have_midi_sfx(&midipack);
 	strip_path(configpack);
 	strip_path(relitpack);
 	strip_path(rolandpack);

@@ -47,6 +47,8 @@ const int PALETTE_SINGLE_LIGHT = 11;
 const int PALETTE_MANY_LIGHTS  = 12;
 
 class Palette {
+	class Unflash_red;
+	std::weak_ptr<Unflash_red> red_flash;    // The time queue owns the pending restore.
 	Image_window8* win;
 	unsigned char  pal1[768];
 	unsigned char  pal2[768];
@@ -89,6 +91,7 @@ public:
 	}
 
 	void flash_red();    // Flash red for a moment.
+	void end_flash_red();    // Restore immediately before a conversation pauses the clock.
 	// Set desired palette.
 	void set(int pal_num, int new_brightness = -1, bool repaint = true);
 	void set(const unsigned char palnew[768], int new_brightness = -1, bool repaint = true, bool border255 = false);

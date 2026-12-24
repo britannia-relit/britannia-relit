@@ -399,6 +399,23 @@ void Game_map::set_chunk_terrain(
 }
 
 /*
+ *  Give this location an independent terrain. Append so no existing
+ *  terrain index changes, even for maps that have not been loaded.
+ */
+int Game_map::duplicate_chunk_terrain(int cx, int cy) {
+	const int index = get_num_chunk_terrains();
+	if (index > 32767) {    // terrain_map stores signed shorts.
+		return -1;
+	}
+	auto copy = std::make_unique<Chunk_terrain>(*get_terrain(terrain_map[cx][cy]));
+	chunk_terrains->push_back(copy.get());
+	copy.release();
+	chunk_terrains_modified = true;
+	set_chunk_terrain(cx, cy, index);
+	return index;
+}
+
+/*
  *  Build a file name with the map directory before it; ie,
  *      get_mapped_name("<GAMEDAT>/ireg, 3, to) will store
  *          "<GAMEDAT>/map03/ireg".

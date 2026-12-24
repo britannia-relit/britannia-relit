@@ -32,7 +32,7 @@ namespace Tactical {
 // Auto-pause triggers, each one switchable (config/gameplay/combat/tactical).
 enum Trigger {
 	combat_start = 0,    // An enemy is sighted (the party is engaged).
-	member_ready,        // A party member's gauge is full and they have nothing to do.
+	member_ready,        // A party member needs help choosing what to do.
 	member_hurt,         // A party member fell below 'hurt_percent' health.
 	member_down,         // A party member fell, or was put to sleep or paralysed.
 	out_of_ammo,         // A party member's weapon ran out of ammunition or charges.
@@ -42,13 +42,13 @@ enum Trigger {
 };
 
 struct Settings {
-	bool triggers[trigger_count] = {true, true, true, true, true, true, true};
+	bool triggers[trigger_count] = {true, true, true, true, true, false, false};
 	int  hurt_percent            = 33;      // 'member_hurt' fires below this health fraction.
 	int  slow_divisor            = 3;       // Slow motion runs time at 1/n.
 	bool hover_info              = true;    // Health and hit chance under the mouse.
 	bool portrait_gauge          = true;    // The action gauge on the party portraits.
 	bool floating_numbers        = true;    // Damage and healing as rising numbers.
-	bool hit_stop                = true;    // Heavy blows stop time for a moment (any combat mode).
+	bool hit_stop                = true;    // Brief pause on heavy melee hits (any combat mode).
 	bool stagger                 = true;    // Heavy melee blows knock back and slow (tactical rules).
 };
 
@@ -65,7 +65,7 @@ bool floating_numbers();    // Rising damage numbers replace the classic text.
 // Triggers (true when the game paused for it).
 bool auto_pause(Trigger trigger, Actor* who, const char* detail = nullptr);
 void enemy_sighted(Actor* who);
-bool ready_for_orders(Actor* npc, bool gauge_full);    // The 'member_ready' prompt.
+bool ready_for_orders(Actor* npc);    // The 'member_ready' prompt.
 void target_lost(Actor* npc);                          // npc's target died or vanished.
 void note_health(Actor* actor, int old_hp, int new_hp);
 void note_member_down(Actor* actor, const char* what);
@@ -75,7 +75,7 @@ void combat_toggled(bool in_combat);     // From Game_window::toggle_combat().
 void tick(uint32 now);                   // From the main loop.
 void reset();                            // The world is being cleared.
 void gump_closed(CombatOrder_gump* gump);
-void gump_position(int& x, int& y, int w, int h);    // Where the player put the command gump (kept on screen).
+void gump_position(int& x, int& y, int w, int h);    // Choose a clear spot for the command gump on each pause.
 void gump_moved(int x, int y);                       // The player dragged it.
 
 // Selection and orders while paused.
@@ -102,17 +102,20 @@ bool key(int keycode, bool down);
 bool slow();
 void toggle_slow();
 
-// How blows feel (in every combat mode; the stagger is a tactical rule):
-// sparks, blood or a flash by the kind of blow, a moment's hit-stop with
-// the victim shaking on a heavy one or a kill, and in tactical mode a heavy
-// melee blow knocks the victim back a tile and costs it gauge.
+// Every hit can cause sparks, blood or a flash. Only confirmed heavy
+// melee hits can briefly pause the clock. In tactical mode they can
+// also knock the victim back a tile and cost it gauge.
 void struck(Actor* target, Game_object* attacker, int damage, int type, int old_hp, int new_hp);
+void melee_contact(Actor* target, Actor* attacker, int hp_before);
 void glanced(Actor* target, Game_object* attacker);    // Off its armour.
 void fallen(Actor* actor);                             // Its body drops (from Actor::die).
-int  shake_offset(const Game_object* obj, uint32 now);    // Game pixels across, while it shakes.
+bool melee_stagger(Actor* target, Actor* attacker, int hp_before, unsigned int extra = 0);
+void dodged(Actor* target, Game_object* attacker);
+void apply_reaction(const Game_object* obj, uint32 now, int& x, int& y);
 
 // Rules.
-int          hit_chance(Actor* attacker, Actor* target);    // Percent; -1 unknown, -2 out of range.
+int          hit_chance(Actor* attacker, Actor* target);    // Percent; -1 unknown, -2 out of range, -3 blocked, -4 no ammo.
+std::string  attack_hint(Actor* attacker, Actor* target);
 int          defence_bonus(const Actor* actor);             // The 'defend' order.
 int          attack_bonus(const Actor* attacker, Game_object* target);    // Flanking.
 unsigned int attack_cost(const Actor* actor, int weapon_shape);           // Gauge an attack costs.

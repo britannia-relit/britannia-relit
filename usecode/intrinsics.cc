@@ -62,6 +62,7 @@
 #include "playscene.h"
 #include "ready.h"
 #include "rect.h"
+#include "relit_sounds.h"
 #include "schedule.h"
 #include "sleeplapse.h"
 #include "spellbook.h"
@@ -953,7 +954,13 @@ USECODE_INTRINSIC(play_music) {
 	if (track == 0xff) {                       // I think this is right:
 		Audio::get_ptr()->cancel_streams();    // Stop playing.
 	} else {
-		Audio::get_ptr()->start_music(track, (parms[0].get_int_value() >> 8) & 0x01);
+		// Using an instrument plays a tune at the object.
+		// Leave ordinary score cues and installations without Ogg tracks alone.
+		const int first_tune = GAME_SI ? 45 : 56;
+		if (track < first_tune || track > first_tune + 3 || parms.size() < 2
+			|| !Relit_sounds::play_instrument(get_item(parms[1]), track)) {
+			Audio::get_ptr()->start_music(track, (parms[0].get_int_value() >> 8) & 0x01);
+		}
 
 		// If a number but not an NPC, get out (for e.g.,
 		// SI function 0x1D1).
@@ -1240,7 +1247,7 @@ USECODE_INTRINSIC(set_alignment) {
 		const int oldalign = npc->get_effective_alignment();
 		npc->set_effective_alignment(val);
 		if (oldalign != val) {    // Changed? Force search for new opp.
-			Combat_schedule::stop_attacking_npc(npc);
+			Combat_schedule::stop_attacking_npc(npc, true);
 			npc->set_target(nullptr);
 		}
 		// For fixing List Field fleeing:
@@ -3353,7 +3360,8 @@ USECODE_INTRINSIC(play_sound_effect) {
 	// Play music(isongnum).
 	COUT("Sound effect " << parms[0].get_int_value() << " request in usecode");
 
-	Audio::get_ptr()->play_sound_effect(parms[0].get_int_value());
+	const int origin = call_stack.empty() || !call_stack.front() ? -1 : call_stack.front()->function->id;
+	Audio::get_ptr()->play_sound_effect(Audio::action_sfx("usecode", origin, parms[0].get_int_value()));
 	return no_ret;
 }
 
@@ -3363,7 +3371,8 @@ USECODE_INTRINSIC(play_sound_effect2) {
 	}
 	// Play music(songnum, item).
 	Game_object* obj = get_item(parms[1]);
-	Object_sfx::Play(obj, parms[0].get_int_value(), 0);
+	const int origin = call_stack.empty() || !call_stack.front() ? -1 : call_stack.front()->function->id;
+	Object_sfx::Play(obj, Audio::action_sfx("usecode", origin, parms[0].get_int_value()), 0);
 #ifdef DEBUG
 	cout << "Sound effect(2) " << parms[0].get_int_value() << " request in usecode" << endl;
 #endif

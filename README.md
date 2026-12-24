@@ -9,7 +9,7 @@
   The original 1992 pixel art, untouched, lit in true colour on the GPU, in an HD-2D style.<br>
   Shadows from the sun and both moons, a year of seasons and weather, a simulated sea,<br>
   hills, real-time tactical combat, and a voice for everyone who speaks.<br>
-  For <b>The Black Gate</b> and, new in beta 0.2, <b>Serpent Isle</b>.
+  For <b>The Black Gate</b> and <b>Serpent Isle</b>. New in beta 0.3: <b>World Builder</b>, to shape a Britannia of your own.
 </p>
 
 <p align="center">
@@ -25,11 +25,11 @@
   <img alt="GPU: Vulkan or Metal" src="https://img.shields.io/badge/GPU-Vulkan%20%C2%B7%20Metal-8a5a2b">
   <a href="COPYING"><img alt="Licence: GPL v2 or later" src="https://img.shields.io/badge/licence-GPL--2.0--or--later-3b6ea5"></a>
   <a href="https://github.com/exult/exult"><img alt="Built on Exult" src="https://img.shields.io/badge/built%20on-Exult-555"></a>
-  <img alt="Status: beta" src="https://img.shields.io/badge/status-beta%200.2-b5462f">
+  <img alt="Status: beta" src="https://img.shields.io/badge/status-beta%200.3-b5462f">
 </p>
 
 > [!NOTE]
-> **This is a beta release (v0.2).** It is very playable, but expect rough edges, and keep backups of your saves.
+> **This is a beta release (v0.3.0).** It is very playable, but expect rough edges, and keep backups of your saves.
 > It has been played and tested mostly on **Linux**. The Windows and macOS builds are made automatically and have had
 > far less testing so far, so reports from those systems are especially welcome.
 
@@ -230,6 +230,7 @@ Walks recorded straight from the game, a few minutes of play each. More on the [
 | **The world** | Hills and dunes, trees that sway in the wind, snow that lies and melts, creatures about the place, monsters that stay slain for a while. |
 | **Serpent Isle** | The second game plays with the same light: its snowfields and sea ice, its three cities and its own seasons. |
 | **Voices** | A spoken voice for every character who speaks, some 29,000 lines, barks over people's heads and ambience under conversations ([more below](#a-voice-for-everyone-who-speaks)). |
+| **World Builder** | Shape the land, build and furnish houses, add people with daily routines, animals, enemies and triggers, all in separate world files (The Black Gate). [Guide](https://britannia-relit.pages.dev/help#builder) |
 | **Combat** | Real-time tactical combat that pauses itself when it matters, orders for each companion, hit chances, slow motion, blows you can feel. |
 | **Feel** | Smooth walking and pixel-by-pixel scrolling, a clock and calendar in the corner, footsteps, colour looks from any `.cube` LUT and a CRT screen ([more below](#looks-and-the-crt-screen)). |
 | **3D** | A red/cyan anaglyph mode: every pixel's height is known, so roofs and trees stand out of the screen. |

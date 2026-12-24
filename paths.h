@@ -22,6 +22,7 @@
 #define PATHS_H 1
 
 #include "PathFinder.h"
+#include "actor-space.h"
 #include "chunks.h"
 #include "rect.h"
 #include "tiles.h"
@@ -36,6 +37,7 @@ class Game_window;
 class Actor_pathfinder_client : public Pathfinder_client {
 	int    dist;           // Distance for success.
 	Actor* npc;            // Who this represents.
+	actor_space::Nearby nearby;
 	bool   ignore_npcs;    // If NPCs are nonblocking.
 	int    check_blocking(const Tile_coord& from, const Tile_coord& to) const;
 
@@ -145,17 +147,40 @@ public:
 	// Check for unblocked straight path.
 	static bool is_straight_path(const Tile_coord& from, const Tile_coord& to);
 	static bool is_straight_path(Game_object* from, Game_object* to);
+	static bool is_straight_path(Game_object* from, Game_object* to, const Tile_coord& origin);
+	static bool clear_missile_path(Game_object* from, Game_object* to, const Tile_coord& origin);
+	static bool ally_crossing(Actor* shooter, Game_object* target);
 };
 
 /*
  *  Pathfinding for monsters, who may be bigger than 1x1:
  */
 class Monster_pathfinder_client : public Fast_pathfinder_client {
+	actor_space::Nearby nearby;
+	Actor*              attacker   = nullptr;
+	Game_object*        opponent   = nullptr;
+	bool                clear_shot = false;
+	bool                physical     = false;
+	int                 reach      = 0;
+	int                 melee_reach = 0;
+	int                 min_distance = 0;
+	bool                flank        = false;
 	int intelligence;    // NPC's intelligence.
 public:
 	Monster_pathfinder_client(Actor* npc, const Tile_coord& dest, int dist);
 	// For combat:
-	Monster_pathfinder_client(Actor* attacker, int reach, Game_object* opponent);
+	Monster_pathfinder_client(
+			Actor* attacker, int reach, Game_object* opponent, bool clear_shot = false, int melee_reach = 0, bool physical = false);
+
+	bool front_full() const;
+
+	void prefer_position(int minimum, bool side_or_rear) {
+		min_distance = minimum;
+		flank        = side_or_rear;
+	}
+
+	bool at_goal(const Tile_coord& tile, const Tile_coord& goal) const override;
+	int  estimate_cost(const Tile_coord& from, const Tile_coord& to) const override;
 	// Figure when to give up.
 	int get_max_cost(int cost_to_goal) const override;
 	// Figure cost for a single step.

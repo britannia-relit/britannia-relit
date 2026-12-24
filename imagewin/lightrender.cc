@@ -27,6 +27,9 @@
 #include "Configuration.h"
 #include "colorlut.h"
 #include "gbuffer.h"
+#include "relief/effect-depth.h"
+#include "relief/mountain-depth.h"
+#include "relief/soil.h"
 #include "listfiles.h"
 #include "utils.h"
 
@@ -114,6 +117,7 @@ namespace {
 	constexpr int max_carpets   = 2;
 	constexpr int max_dragons   = 4;
 	constexpr int max_wakes     = 96;
+	constexpr int max_mist_trails = 9;    // Avatar and companions.
 
 	// Matches the uniform blocks in frame.glsl (std140), one after another:
 	// SDL's Vulkan backend lets a shader see only the first 4 KiB of each,
@@ -173,6 +177,9 @@ namespace {
 		float carpets[max_carpets * 2][4];
 		float dragons[max_dragons * 2][4];
 		float wakes[max_wakes][4];
+		float mist_info[4];
+		float mist_trails[max_mist_trails][4];
+		float dragon_jets[max_dragons * 2][4];
 		// Block 3.
 		float prints[max_prints][4];
 		float openings[max_openings * 2][4];
@@ -599,6 +606,8 @@ void Light_frame::load_settings(Configuration* config) {
 	int ao_lvl;
 	config->value("config/video/hd_ambient_occlusion", ao_lvl, 2);
 	set_ao(ao_lvl);
+	config->value("config/video/hd_swing_motion", swing_motion, 1);
+	swing_motion = std::clamp(swing_motion, 0, 2);
 	config->value("config/video/hd_terrain", terrain_level, 2);
 	terrain_level = std::clamp(terrain_level, 0, 3);
 	config->value("config/video/hd_lut", lut, "none");
@@ -615,6 +624,10 @@ void Light_frame::load_settings(Configuration* config) {
 			set_crt(i);
 		}
 	}
+	config->value("config/video/hd_crt_ui", value, "yes");
+	crt_ui = value != "no";
+	config->value("config/video/hd_crt_flat", value, "no");
+	crt_flat = value == "yes";
 	config->value("config/video/hd_water", value, "yes");
 	hd_water = value == "yes";
 	config->value("config/video/hd_weather", value, "yes");
@@ -740,10 +753,13 @@ void Light_frame::save_settings(Configuration* config) const {
 	config->set("config/video/hd_vignette", vignette_level, false);
 	config->set("config/video/hd_stereo", stereo_level, false);
 	config->set("config/video/hd_ambient_occlusion", ao_level, false);
+	config->set("config/video/hd_swing_motion", swing_motion, false);
 	config->set("config/video/hd_terrain", terrain_level, false);
 	config->set("config/video/hd_lut", lut.empty() ? std::string("none") : lut, false);
 	config->set("config/video/hd_lut_strength", int(std::lround(std::clamp(lut_strength, 0.0f, 1.0f) * 100.0f)), false);
 	config->set("config/video/hd_crt", crt_names[std::clamp(crt_kind, 0, crt_count() - 1)], false);
+	config->set("config/video/hd_crt_ui", crt_ui ? "yes" : "no", false);
+	config->set("config/video/hd_crt_flat", crt_flat ? "yes" : "no", false);
 	config->set("config/video/hd_water", hd_water ? "yes" : "no", false);
 	config->set("config/video/hd_weather", hd_weather ? "yes" : "no", false);
 	config->set("config/video/hd_seasons", seasons ? "yes" : "no", false);
@@ -902,7 +918,7 @@ bool Light_renderer::init() {
 	glow_shader      = make_shader(device, SHADER(glow), 7);
 	bloom_shader     = make_shader(device, SHADER(bloom), 2);
 	depth_shader     = make_shader(device, SHADER(depth), 2);
-	post_shader      = make_shader(device, SHADER(post), 7);
+	post_shader      = make_shader(device, SHADER(post), 11);
 	crt_shader       = make_shader(device, SHADER(crt), 1);
 	water_shader     = make_shader(device, SHADER(water), 13);
 	ocean_shader     = make_shader(device, SHADER(ocean), 1);
@@ -927,6 +943,9 @@ bool Light_renderer::init() {
 }
 
 Light_renderer::~Light_renderer() {
+	if (hidden_upload) {
+		SDL_ReleaseGPUFence(device, hidden_upload);
+	}
 	free_textures();
 	if (lut_tex) {
 		SDL_ReleaseGPUTexture(device, lut_tex);
@@ -1075,8 +1094,8 @@ namespace {
 	}
 }    // namespace
 
-bool Light_renderer::resize(int w, int h) {
-	if (w == width && h == height && lighting_state) {
+bool Light_renderer::resize(int w, int h, bool export_depth) {
+	if (w == width && h == height && export_depth == packed_effects && lighting_state) {
 		return true;
 	}
 	free_textures();
@@ -1084,7 +1103,8 @@ bool Light_renderer::resize(int w, int h) {
 	surface_tex = make_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, w, h);
 	normal_tex  = make_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, w, h);
 	palette_tex = make_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 256, 2);
-	effects_tex = make_texture(device, SDL_GPU_TEXTUREFORMAT_R8_UNORM, w, h);
+	packed_effects = export_depth;
+	effects_tex = make_texture(device, packed_effects ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM : SDL_GPU_TEXTUREFORMAT_R8_UNORM, w, h);
 	ceiling_tex = make_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, w, h);
 	glass_tex   = make_texture(device, SDL_GPU_TEXTUREFORMAT_R8_UNORM, w, h);
 	// (The roof map, and under it the lie of the land: frame.glsl.)
@@ -1093,7 +1113,8 @@ bool Light_renderer::resize(int w, int h) {
 	river_tex   = make_texture(device, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, Light_frame::river_map_size, Light_frame::river_map_size);
 	SDL_GPUTransferBufferCreateInfo tinfo{};
 	tinfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-	tinfo.size  = Uint32(3 * align16(size_t(w) * h) + 3 * align16(size_t(w) * h * 4) + 256 * 2 * 4
+	tinfo.size  = Uint32((packed_effects ? 2 : 3) * align16(size_t(w) * h)
+						 + (packed_effects ? 4 : 3) * align16(size_t(w) * h * 4) + 256 * 2 * 4
 						 + 3 * Light_frame::roof_map_bytes * Light_frame::roof_map_w * Light_frame::roof_map_h
 						 + Light_frame::print_map_size * Light_frame::print_map_size
 						 + 4 * Light_frame::river_map_size * Light_frame::river_map_size);
@@ -1322,10 +1343,10 @@ bool Light_renderer::resize_output(int w, int h) {
 				{{scene_surface, sampler},
 				 {effects_tex, sampler},
 				 {palette_tex, sampler},
-				 {gpu_texture_of(blur[0].target), sampler},
-				 {gpu_texture_of(blur[1].target), sampler},
-				 {gpu_texture_of(blur[2].target), sampler},
-				 {gpu_texture_of(blur[3].target), sampler},
+				 {gpu_texture_of(blur[0].target), linear_sampler},
+				 {gpu_texture_of(blur[1].target), linear_sampler},
+				 {gpu_texture_of(blur[2].target), linear_sampler},
+				 {gpu_texture_of(blur[3].target), linear_sampler},
 				 {scene_index, sampler},
 				 {gpu_texture_of(mask.target), sampler},
 				 {roof_tex, sampler}});
@@ -1354,7 +1375,11 @@ SDL_GPURenderState* Light_renderer::make_post_state() {
 			 {scene_surface, sampler},
 			 {lut_tex, lut_nearest ? sampler : linear_sampler},
 			 {roof_tex, linear_sampler},
-			 {gpu_texture_of(depth.target), linear_sampler}});
+			 {gpu_texture_of(depth.target), linear_sampler},
+			 {gpu_texture_of(scene[0]), sampler},
+			 {effects_tex, sampler},
+			 {palette_tex, sampler},
+			 {gpu_texture_of(mask.target), sampler}});
 }
 
 /*
@@ -1454,7 +1479,18 @@ bool Light_renderer::upload(
 		const unsigned char* effects, const unsigned char* glass, const unsigned char* albedo, const unsigned char* live,
 		const unsigned char* roofs, const unsigned char* heights, const unsigned char* desert, bool raised, const uint16* leaves, const Light_frame::Woodland* woodland,
 		const unsigned char* prints,
-		const unsigned char* rivers) {
+		const unsigned char* rivers, const Roof_lighting& roof_lighting, int origin_x, int origin_y) {
+	// Hidden windows have no swapchain to pace submissions. Wait for the
+	// previous upload (queued after the preceding frame) before cycling
+	// buffers again. The current frame can still overlap GPU rendering.
+	if (hidden_upload) {
+		const bool ready = SDL_WaitForGPUFences(device, true, &hidden_upload, 1);
+		SDL_ReleaseGPUFence(device, hidden_upload);
+		hidden_upload = nullptr;
+		if (!ready) {
+			return false;
+		}
+	}
 	const size_t index_size = align16(size_t(width) * height);
 	const size_t plane_size = align16(size_t(width) * height * 4);
 	auto*        dst        = static_cast<uint8*>(SDL_MapGPUTransferBuffer(device, transfer, true));
@@ -1471,11 +1507,69 @@ bool Light_renderer::upload(
 		std::memcpy(plane_dst[0] + size_t(y) * width * 4, surface_plane + size_t(y) * surface->pitch, size_t(width) * 4);
 		std::memcpy(plane_dst[1] + size_t(y) * width * 4, normal_plane + size_t(y) * surface->pitch, size_t(width) * 4);
 	}
-	uint8* fdst = dst + index_size + 2 * plane_size;
-	for (int y = 0; y < height; y++) {
-		std::memcpy(fdst + size_t(y) * width, effects + size_t(y) * surface->pitch, width);
+	// Strip temporary floor tags only from the upload copy. The soil
+	// pass still reads the originals, including their neighbouring tiles.
+	const auto& terrain = Light_frame::get();
+	bool have_range = false;
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			const int  i     = y * surface->pitch + x;
+			if (packed_effects && !have_range && relit::mountain_pixel(surface_plane[i])) {
+				have_range = true;
+			}
+			// In 2D the soil normal alone picks out the cobbles. Keep the
+			// shader's additional bump for stereo and RGB-D output.
+			const bool cobbles = relit::cobble_ink(normal_plane[i]);
+			if (cobbles || relit::plank_ink(normal_plane[i]) || relit::carpet_ink(normal_plane[i])) {
+				const int dst_byte = 4 * (y * width + x) + 3;
+				plane_dst[1][dst_byte] = 0;
+				if (cobbles ? !packed_effects : relit::plank_top(surface_plane[i])) {
+					plane_dst[0][dst_byte] |= Gbuf::Mapped;
+				}
+				continue;
+			}
+			const auto stone = relit::paving_profile(surface_plane[i], normal_plane[i]);
+			if (stone == relit::Paver::None) {
+				continue;
+			}
+			const int dst_byte     = 4 * (y * width + x) + 3;
+			plane_dst[1][dst_byte] = 0;
+			if (relit::curb_grass(stone, pixels[i])) {
+				plane_dst[0][dst_byte] = Gbuf::Grass;
+			}
+		}
 	}
-	uint8* cdst = fdst + index_size;
+	// The red channel is always the effect index. Only depth exports need
+	// the extra channels. Clear them even on terrain cache hits and water.
+	uint8*       fdst        = dst + index_size + 2 * plane_size;
+	const size_t effect_size = packed_effects ? plane_size : index_size;
+	for (int y = 0; y < height; ++y) {
+		const auto* row = effects + size_t(y) * surface->pitch;
+		if (packed_effects) {
+			auto* out = fdst + size_t(y) * width * 4;
+			for (int x = 0; x < width; ++x) {
+				out[4 * x] = row[x];
+				out[4 * x + 1] = out[4 * x + 2] = out[4 * x + 3] = 0;
+			}
+		} else {
+			std::memcpy(fdst + size_t(y) * width, row, width);
+		}
+	}
+	if (packed_effects) {
+		for (const auto& stamp : terrain.effect_stamps) {
+			relit::stamp_effect(fdst, width, height, origin_x, origin_y, stamp, normal_plane, surface->pitch);
+		}
+	}
+	relit::soil_relief(
+			packed_effects ? fdst : nullptr, plane_dst[1], surface_plane, normal_plane, pixels, albedo, surface->pitch, width, height,
+			int(terrain.world_x) - origin_x, int(terrain.world_y) - origin_y, terrain.on(Light_frame::Fx_detail));
+	if (have_range) {
+		static thread_local relit::MountainDepth mountains;
+		mountains.tune(SDL_getenv("RELIT_MOUNTAIN_FILE"));
+		mountains.apply(fdst, surface_plane, pixels, albedo, surface->pitch, width, height);
+	}
+	roof_lighting.apply(plane_dst[0], plane_dst[1], width, height, origin_x, origin_y, surface_plane, surface->pitch, pixels, albedo);
+	uint8* cdst = fdst + effect_size;
 	for (int y = 0; y < height; y++) {
 		std::memcpy(cdst + size_t(y) * width * 4, ceiling_plane + size_t(y) * surface->pitch, size_t(width) * 4);
 	}
@@ -1538,6 +1632,9 @@ bool Light_renderer::upload(
 	} else {
 		std::memset(mdst + print_size, 0, river_size);
 	}
+	const Uint32 ceiling_offset = Uint32(cdst - dst);
+	const Uint32 glass_offset   = Uint32(gldst - dst);
+	const Uint32 palette_offset = Uint32(pdst - dst);
 	SDL_UnmapGPUTransferBuffer(device, transfer);
 
 	SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
@@ -1564,20 +1661,20 @@ bool Light_renderer::upload(
 	src.offset     = Uint32(index_size + 2 * plane_size);
 	region.texture = effects_tex;
 	SDL_UploadToGPUTexture(pass, &src, &region, true);
-	src.offset     = Uint32(2 * index_size + 2 * plane_size);
+	src.offset     = ceiling_offset;
 	region.texture = ceiling_tex;
 	SDL_UploadToGPUTexture(pass, &src, &region, true);
-	src.offset     = Uint32(2 * index_size + 3 * plane_size);
+	src.offset     = glass_offset;
 	region.texture = glass_tex;
 	SDL_UploadToGPUTexture(pass, &src, &region, true);
-	src.offset         = Uint32(3 * index_size + 3 * plane_size);
+	src.offset         = palette_offset;
 	src.pixels_per_row = 256;
 	src.rows_per_layer = 2;
 	region.w           = 256;
 	region.h           = 2;
 	region.texture     = palette_tex;
 	SDL_UploadToGPUTexture(pass, &src, &region, true);
-	src.offset         = Uint32(3 * index_size + 3 * plane_size + 256 * 2 * 4);
+	src.offset         = palette_offset + 256 * 2 * 4;
 	src.pixels_per_row = Light_frame::roof_map_w;
 	src.rows_per_layer = 3 * Light_frame::roof_map_h;
 	region.w           = Light_frame::roof_map_w;
@@ -1598,6 +1695,11 @@ bool Light_renderer::upload(
 	region.texture = river_tex;
 	SDL_UploadToGPUTexture(pass, &src, &region, true);
 	SDL_EndGPUCopyPass(pass);
+	SDL_Window* window = SDL_GetRenderWindow(renderer);
+	if (!window || (SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+		hidden_upload = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+		return hidden_upload != nullptr;
+	}
 	return SDL_SubmitGPUCommandBuffer(cmd);
 }
 
@@ -1999,11 +2101,11 @@ void Light_renderer::compose_scene(const Light_frame& frame, int origin_x, int o
 bool Light_renderer::prepare(
 		const SDL_Surface* surface, const uint32* surface_plane, const uint32* normal_plane, const uint32* ceiling_plane,
 		const unsigned char* effects, const unsigned char* glass, const uint32* tree_front, const unsigned char* albedo,
-		const unsigned char* live, const Light_frame& frame, int origin_x, int origin_y, const SDL_FRect& view) {
+		const unsigned char* live, const Light_frame& frame, int origin_x, int origin_y, const SDL_FRect& view, bool export_depth) {
 	if (frame.lut != lut_loaded) {
 		load_lut(frame.lut);
 	}
-	if (!surface || !surface_plane || !normal_plane || !ceiling_plane || !effects || !glass || !resize(surface->w, surface->h)
+	if (!surface || !surface_plane || !normal_plane || !ceiling_plane || !effects || !glass || !resize(surface->w, surface->h, export_depth || frame.stereo > 0)
 		|| !upload(surface, surface_plane, normal_plane, ceiling_plane, effects, glass, albedo, live,
 				   frame.roof_map.size() == size_t(Light_frame::roof_map_bytes * Light_frame::roof_map_w * Light_frame::roof_map_h)
 						   ? frame.roof_map.data()
@@ -2020,7 +2122,8 @@ bool Light_renderer::prepare(
 						   ? frame.print_map.data()
 						   : nullptr,
 				   frame.river_map.size() == size_t(4 * Light_frame::river_map_size * Light_frame::river_map_size)
-						   ? frame.river_map.data() : nullptr)
+						   ? frame.river_map.data() : nullptr,
+				   frame.roof_lighting, origin_x, origin_y)
 		|| !upload_trees(surface, tree_front, frame)) {
 		return false;
 	}
@@ -2048,7 +2151,7 @@ bool Light_renderer::prepare(
 		const float             screen = float(std::max(out_height, 1)) / 768.0f;
 		u.crt[0]  = frame.crt_kind > 0 ? 1.0f : 0.0f;
 		u.crt[1]  = float(t.mask);
-		u.crt[2]  = t.curvature;
+		u.crt[2]  = frame.crt_flat ? 0.0f : t.curvature;
 		u.crt[3]  = t.mask_str;
 		u.crt2[0] = t.scanlines;
 		u.crt2[1] = t.beam_min;
@@ -2057,7 +2160,7 @@ bool Light_renderer::prepare(
 		u.crt3[0] = t.brightness;
 		u.crt3[1] = t.softness;
 		u.crt3[2] = std::max(3.0f, std::round(t.triad * screen / 3.0f) * 3.0f);    // (Whole pixels a phosphor.)
-		u.crt3[3] = t.corners;
+		u.crt3[3] = frame.crt_flat ? 0.0f : t.corners;
 	}
 	// (Part of the hills, as strong as they are: Light_frame::depth_tuned.)
 	const bool hills = !frame.terrain_map.empty();    // (Filled while the hills are on: gamerend.cc.)
@@ -2360,6 +2463,15 @@ bool Light_renderer::prepare(
 		// (Asleep: 1 + the seed; awake: the seed alone.)
 		b[2]     = (d.asleep ? 1.0f : 0.0f) + std::clamp(d.seed, 0.0f, 0.999f);
 		b[3]     = d.phase;
+		float* jet = u.dragon_jets[2 * n];
+		jet[0] = d.jet_dx;
+		jet[1] = d.jet_dy;
+		jet[2] = d.jet_z;
+		jet[3] = d.intensity;
+		float* timing = u.dragon_jets[2 * n + 1];
+		timing[0] = d.front;
+		timing[1] = d.tail;
+		timing[2] = d.age;
 		n++;
 	}
 	u.breath_info[1] = float(n);
@@ -2421,6 +2533,18 @@ bool Light_renderer::prepare(
 		n++;
 	}
 	u.counts[2] = float(n);
+	n = 0;
+	for (const Mist_trail& trail : frame.mist_trails) {
+		if (n == max_mist_trails) {
+			break;
+		}
+		float* a = u.mist_trails[n++];
+		a[0] = trail.x;
+		a[1] = trail.y;
+		a[2] = trail.tail_x;
+		a[3] = trail.tail_y;
+	}
+	u.mist_info[0] = float(n);
 	n           = 0;
 	for (const Wake_point& w : frame.wakes) {
 		if (n == max_wakes) {
@@ -2526,10 +2650,12 @@ bool Light_renderer::prepare(
 		run_pass(bloom[i]);
 	}
 	u.pass[2] = tree_indices.empty() ? 0.0f : 1.0f;    // (As compose_scene() left it.)
-	u.pass[3] = 0;
 	SDL_SetGPURenderState(renderer, nullptr);
 	SDL_SetRenderTarget(renderer, prev_target);
+	// At native resolution sample both rings along the grass/road verge.
+	u.pass[3] = packed_effects && !frame.crt_kind ? 1.f : 0.f;
 	set_uniforms(lighting_state);
+	u.pass[3] = 0.f;
 	return true;
 }
 
@@ -2626,7 +2752,10 @@ void Light_renderer::step_sea(const Light_frame& frame, int origin_x, int origin
 	}
 }
 
-bool Light_renderer::draw(const SDL_FRect* dst) {
+bool Light_renderer::draw(const SDL_FRect* dst, bool* encoded_depth, const std::function<void()>& paint_ui) {
+	if (encoded_depth) {
+		*encoded_depth = false;
+	}
 	if (!lighting_state) {
 		return false;
 	}
@@ -2640,6 +2769,13 @@ bool Light_renderer::draw(const SDL_FRect* dst) {
 		}
 	}
 	const SDL_FRect src = {view_src[0], view_src[1], view_src[2], view_src[3]};
+	// A live RGB-D feed already needs a full-size post pass and two
+	// transfers. Shade the world once per game pixel, keeping UI and
+	// subpixel tree movement at the requested output resolution.
+	if (encoded_depth && Light_frame::get().crt_kind == 0) {
+		ow = std::max(1, int(std::lround(src.w)));
+		oh = std::max(1, int(std::lround(src.h)));
+	}
 	if (!finish || !resize_output(ow, oh)) {
 		// Original look and debug views go straight to the screen.
 		SDL_SetGPURenderState(renderer, lighting_state);
@@ -2659,6 +2795,13 @@ bool Light_renderer::draw(const SDL_FRect* dst) {
 	set_uniforms(water_state);
 	SDL_SetGPURenderState(renderer, skip & 1 ? nullptr : water_state);
 	SDL_RenderTexture(renderer, lit, nullptr, nullptr);
+	const bool crt = Light_frame::get().crt_kind > 0 && crt_src && crt_state;
+	const bool pack = encoded_depth && !crt && !(skip & 4);
+	const float stereo = u.fx[2][2];
+	if (pack) {
+		// Monoscopic RGB and aligned depth. Leave the user's glasses setting intact.
+		u.fx[2][2] = -1.f;
+	}
 	// (The air goes back into 'lit', which isn't needed any more.)
 	SDL_SetRenderTarget(renderer, lit);
 	set_uniforms(air_state);
@@ -2670,15 +2813,32 @@ bool Light_renderer::draw(const SDL_FRect* dst) {
 	}
 	SDL_SetRenderTarget(renderer, window);
 
+	// With the interface inside the tube, use the otherwise unused
+	// alpha channel of crt_src for coverage of the higher-resolution UI.
+	const bool crt_ui = crt && !encoded_depth && Light_frame::get().crt_ui;
+	if (crt_ui && !(skip & 4)) {
+		u.crt[0] = 2.0f;
+	}
 	set_uniforms(post_state);
+	u.fx[2][2] = stereo;
 	SDL_SetGPURenderState(renderer, skip & 4 ? nullptr : post_state);
-	if (Light_frame::get().crt_kind > 0 && crt_src && crt_state) {
+	if (crt) {
 		// The finished picture on a cathode-ray tube (crt.frag).
 		SDL_SetRenderTarget(renderer, crt_src);
 		SDL_RenderTexture(renderer, lit, nullptr, nullptr);
+		// UI layers are already in display colours. Draw them after the
+		// world post pass and before the beam samples this same texture.
+		// RGB-D exports require their own, separate overlay.
+		if (crt_ui) {
+			SDL_SetGPURenderState(renderer, nullptr);
+			paint_ui();
+			// A scaled UI can extend into the borders around the game.
+			u.crt4[0] = u.crt4[1] = 0.0f;
+			u.crt4[2] = u.crt4[3] = 1.0f;
+		} else {
+			std::copy(game_area, game_area + 4, u.crt4);
+		}
 		SDL_SetRenderTarget(renderer, window);
-		auto& cu = *reinterpret_cast<Frame_uniforms*>(uniforms.data());
-		std::copy(game_area, game_area + 4, cu.crt4);
 		set_uniforms(crt_state);
 		SDL_SetGPURenderState(renderer, crt_state);
 		const bool ok = SDL_RenderTexture(renderer, crt_src, nullptr, dst);
@@ -2687,5 +2847,8 @@ bool Light_renderer::draw(const SDL_FRect* dst) {
 	}
 	const bool ok = SDL_RenderTexture(renderer, lit, nullptr, dst);
 	SDL_SetGPURenderState(renderer, nullptr);
+	if (pack) {
+		*encoded_depth = ok;
+	}
 	return ok;
 }

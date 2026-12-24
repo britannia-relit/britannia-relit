@@ -52,6 +52,7 @@ Boston, MA  02111-1307, USA.
 
 struct SDL_Surface;
 struct SDL_IOStream;
+class Rgbd_export;
 class Light_renderer;
 class Image_buffer8;
 
@@ -401,13 +402,19 @@ protected:
 	static SDL_DisplayMode desktop_displaymode;
 	struct SDL_Window*     screen_window;
 	struct SDL_Renderer*   screen_renderer;
+#ifdef __linux__
+	struct Rgbd_deleter { void operator()(Rgbd_export*) const; };
+	std::unique_ptr<Rgbd_export, Rgbd_deleter> rgbd;
+#endif
 	struct SDL_Texture*
 			screen_texture;    // Output of scalers gets drawn here. This may contain partial frames if there is no inter_surface
 	struct SDL_Texture* screen_texture_a;    // What gets drawn to the screen by SDL. The is the accumulation of all updates to
 											 // screen_texture and contains the current full frame being displayed
 
-	// Update screen_texture_a with the dirtyRect changes made to screen_texture and render fullRect of screen_texture_a
-	void UpdateRect(SDL_FRect* dirtyRect, SDL_FRect* fullRect, bool for_screenshot);
+	// Only scale the classic image when it will actually be displayed.
+	bool classic_stale = true;
+	bool update_classic(int x, int y, int w, int h, SDL_FRect& fullrect);
+	void update_frame(int x, int y, int w, int h, bool for_screenshot);
 
 	SDL_Surface* paletted_surface;    // Surface that palette is set on (Example
 									  // res) - Never null
@@ -416,6 +423,7 @@ protected:
 
 	// True-colour lighting (lightrender.h).  Null when off or unavailable.
 	static bool     hd_lighting_wanted;
+	int quake_x = 0, quake_y = 0;    // One presentation, in game pixels.
 	Light_renderer* lighting = nullptr;    // Owned; freed with the renderer.
 	// Lighting G-buffer for ibuf: one uint32 per byte of draw_surface.
 	std::vector<uint32> gbuffer_store;
@@ -445,7 +453,8 @@ protected:
 	// shadows (before the window is cleared); draw_lit() then draws the lit
 	// game image.  Both return false if the lighting isn't used.
 	bool prepare_lit();
-	bool draw_lit();
+	bool draw_lit(bool* encoded_depth, bool& layers_drawn);
+	float crt_input_curve = 0;    // Curve used for the last displayed interface.
 
 	// Layers composited on top of the main image (see class Layer).
 	std::vector<std::unique_ptr<Layer>> layers;
@@ -638,6 +647,12 @@ public:
 		return lighting != nullptr;
 	}
 
+	// Use the painted margin to shake the entire lit scene together.
+	void queue_quake(int dx, int dy) {
+		quake_x = dx;
+		quake_y = dy;
+	}
+
 	// The effects layer (see fx_store), or null when there's no lighting.
 	Image_buffer8* get_fx_buffer();
 	// The ceiling layer (see ceiling_store), or null when there's no lighting.
@@ -684,6 +699,8 @@ public:
 
 	void screen_to_game(int sx, int sy, bool fast, int& gx, int& gy);
 
+	// Layer placement and saved gump positions use the canvas before CRT distortion.
+	void canvas_to_game(int sx, int sy, bool fast, int& gx, int& gy);
 	void game_to_screen(int gx, int gy, bool fast, int& sx, int& sy);
 
 	int get_scaler() {    // Returns 1 or 2.

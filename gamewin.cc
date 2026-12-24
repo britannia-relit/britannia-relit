@@ -43,6 +43,7 @@
 #include "Notebook_gump.h"
 #include "ShortcutBar_gump.h"
 #include "actions.h"
+#include "actor-space.h"
 #include "animate.h"
 #include "audio/midi_drivers/XMidiFile.h"
 #include "barge.h"
@@ -53,10 +54,15 @@
 #include "chunkter.h"
 #include "climate.h"
 #include "combat.h"
+#include "cyclops-swing.h"
+#include "creature-motion.h"
+#include "tqueue.h"
 #include "combat_opts.h"
 #include "conversation.h"
 #include "respawn.h"
+#include "townsfolk.h"
 #include "tactical.h"
+#include "worldeditor.h"
 #include "dir.h"
 #include "drag.h"
 #include "effects.h"
@@ -68,6 +74,7 @@
 #include "game.h"
 #include "gameclk.h"
 #include "gamemap.h"
+#include "relit_sounds.h"
 #include "gamerend.h"
 #include "items.h"
 #include "keyactions.h"
@@ -159,6 +166,7 @@ Game_window* Game_window::game_window = nullptr;
 class Background_noise : public Time_sensitive {
 	int          repeats;       // Repeats in quick succession.
 	int          last_sound;    // # of last sound played.
+	int          bird_channel = -1;
 	Game_window* gwin;
 
 	enum Song_states {
@@ -205,7 +213,18 @@ void Background_noise::handle_event(unsigned long curtime, uintptr udata) {
 	if (weather == 0 && Climate::active()) {
 		weather = Climate::get().music_weather();
 	}
-	const bool    nighttime = bghour < 6 || bghour > 20;
+	const bool relit_world = Relit_sounds::supported_game();
+	const bool nighttime = relit_world ? Relit_sounds::nighttime() : (bghour < 6 || bghour > 20);
+	const bool night_loop = relit_world && nighttime && Relit_sounds::exploration_ambience_playing();
+	if (relit_world && (nighttime || Relit_sounds::wildlife_quiet())) {
+		if (last_sound == 82 || last_sound == 85) {
+			repeats = 0;
+		}
+		if (bird_channel >= 0) {
+			Audio::get_ptr()->stop_sound_effect(bird_channel);
+			bird_channel = -1;
+		}
+	}
 	Combat_schedule::danger_music();
 	if (gwin->is_in_dungeon()) {
 		currentstate = Dungeon;
@@ -223,12 +242,16 @@ void Background_noise::handle_event(unsigned long curtime, uintptr udata) {
 	// The background sfx tracks only play for Digital Music, MT32emu,
 	// MT32/FakeMT32 FMOpl is not sounding acceptable even though the original
 	// used it.
-	const bool play_bg_tracks = player && (player->get_ogg_enabled() || player->is_mt32());
+	const bool play_bg_tracks = !relit_world && player && (player->get_ogg_enabled() || player->is_mt32());
 
 	if (player) {
 		delay                = 1000;    // Quickly get back to this function check
 		const int curr_track = player->get_current_track();
-		if ((curr_track == -1 || laststate != currentstate) && Audio::get_ptr()->is_music_enabled()) {
+		// The original background tracks contain effects, including
+		// birds and storms. Relit mixes these on the effects bus.
+		if (relit_world) {
+			laststate = currentstate;
+		} else if ((curr_track == -1 || laststate != currentstate) && Audio::get_ptr()->is_music_enabled()) {
 			// Conditions: not playing music, playing a background music
 			if (curr_track == -1 || gwin->is_background_track(curr_track)
 				|| ((currentstate == Dungeon) && !is_combat_music(curr_track))) {
@@ -270,13 +293,15 @@ void Background_noise::handle_event(unsigned long curtime, uintptr udata) {
 	// Tests to see if background sfx tracks are playing,
 	// possible when the game has been restored
 	// and the Audio option was changed from OGG/MT32 to something else
-	if (player && !play_bg_tracks
+	if (!relit_world && player && !play_bg_tracks
 		&& ((player->get_current_track() >= 4 && player->get_current_track() <= 7) || player->get_current_track() == 52)) {
 		player->stop_music();
 	}
 	Main_actor* ava = gwin->get_main_actor();
 	// Testing. When outside play birds during daytime or crickets at night
-	if (ava && !gwin->is_main_actor_inside() && currentstate != Dungeon) {
+	if (night_loop || Relit_sounds::outdoor_ambience_playing() || Relit_sounds::wildlife_quiet()) {
+		repeats = 0;
+	} else if (ava && !gwin->is_main_actor_inside() && currentstate != Dungeon) {
 		int                        sound     = -1;    // SFX #.
 		static const unsigned char bgnight[] = {61, 61, 255};
 		static const unsigned char bgday[]   = {82, 85, 85};
@@ -291,8 +316,16 @@ void Background_noise::handle_event(unsigned long curtime, uintptr udata) {
 			}
 			last_sound = sound;
 		}
-		if (sound >= 0 && sound != 255) {
-			Audio::get_ptr()->play_sound_effect(Audio::game_sfx(sound), AUDIO_MAX_VOLUME - 64);
+		// Slot 61 also serves insect attacks. Separate only the ambient
+		// chirp from a nearby frog, so the two don't sound like one call.
+		if (sound == 61 && Relit_sounds::frog_recently_called()) {
+			repeats = 0;
+			delay   = 2000;
+		} else if (sound >= 0 && sound != 255) {
+			const int channel = Audio::get_ptr()->play_sound_effect(Audio::game_sfx(sound), AUDIO_MAX_VOLUME - 64);
+			if (relit_world && (sound == 82 || sound == 85)) {
+				bird_channel = channel;
+			}
 			repeats++;    // Count it.
 			if (rand() % (repeats + 1) == 0) {
 				// Repeat.
@@ -343,7 +376,7 @@ Game_window::Game_window(
 	Image_window::set_hd_lighting_wanted(hd_lighting_str == "yes" || hd_lighting_str == "1");
 	Light_frame::get().load_settings(config);
 	win = new Image_window8(width, height, gwidth, gheight, scale, fullscreen, scaler, fillmode, fillsclr);
-	win->set_title("Exult Ultima VII Engine");
+	win->set_title("Britannia Relit");
 	pal = new Palette();
 	Game_singletons::init(this);    // Everything but 'usecode' exists.
 	Shape_frame::set_to_render(win->get_ib8());
@@ -373,13 +406,14 @@ Game_window::Game_window(
 	config->value("config/gameplay/combat/charmDifficulty", str, "normal");
 	Combat::charmed_more_difficult = (str == "hard");
 	config->set("config/gameplay/combat/charmDifficulty", str, false);
-	config->value("config/gameplay/combat/mode", str, "original");
-	if (str == "tactical") {
-		Combat::mode = Combat::tactical;
+	config->value("config/gameplay/combat/mode", str, "tactical");
+	if (str == "original") {
+		Combat::mode = Combat::original;
 	} else if (str == "keypause") {
 		Combat::mode = Combat::keypause;
 	} else {
-		Combat::mode = Combat::original;
+		Combat::mode = Combat::tactical;
+		str          = "tactical";
 	}
 	config->set("config/gameplay/combat/mode", str, false);
 	Tactical::load_config(config);
@@ -1031,7 +1065,24 @@ void Game_window::resized(
  */
 
 void Game_window::clear_world(bool restoremapedit) {
+	// A walker can survive the map teardown through another reference.
+	// Its old draw dependencies must never be sorted in the restored map.
+	walkers.clear();
+	animated_creatures.clear();
+	creature_art.clear();
+	follow_epoch = -1;
+	walk_lock = 0;
+	World_editor::reset();
 	Tactical::reset();
+	// A restored game must not inherit the previous storm's fading tail.
+	auto& weather = Light_frame::get();
+	weather.showers = {};
+	weather.fx_rain = weather.fx_snow = weather.fog = 0;
+	weather.fx_wetness = weather.fx_snow_cover = 0;
+	if (!weather.ground_held) {
+		weather.wetness = weather.snow_cover = weather.ice = 0;
+	}
+	Relit_sounds::reset_combat();
 	Respawn::reset();
 	const bool edit = cheat.in_map_editor();
 	cheat.set_map_editor(false);
@@ -1569,6 +1620,380 @@ void Game_window::scroll_view_pixels(int dx, int dy) {
 	}
 }
 
+// Only rendered creatures subscribe. Their pose comes from the live action
+// and game clock. Drawing never queues an action or changes an actor frame.
+bool Game_window::creature_motion(Actor* actor) const {
+	return actor && (actor->get_shapenum() == 501 || relit::creature::profile(actor->get_shapenum(), GAME_SI)) && actor->can_act()
+		   && !actor->get_flag(Obj_flags::invisible) && !actor->get_palette_transform() && (GAME_BG || GAME_SI)
+		   && Game::get_modtitle().empty() && Game_window::get_instance()->is_hd_lighting_on() && !Light_frame::get().classic()
+		   && Light_frame::get().swing_motion && !cheat.in_map_editor();
+}
+
+struct Game_window::Travel {
+	relit::gait::Motion motion;
+	Tile_coord          tile;
+	relit::rig::Point   offset{};
+	Shape_frame         drawn;
+	bool                redraw = true;
+	int                 shape;
+	float               scale;
+
+	Travel(Actor* actor, Uint32 now) : motion(actor->get_dir_facing()), tile(actor->get_tile()), shape(actor->get_shapenum()) {
+		const auto p = relit::creature::profile(shape, GAME_SI);
+		scale        = p ? relit::gait::stride / p.stride : 1.f;
+		actor->get_walk_offset_f(now, offset.x, offset.y);
+	}
+
+	void update(Actor* actor, Uint32 now, Uint32 elapsed, bool attack, bool smooth) {
+		const Tile_coord dest = actor->get_tile();
+		const int        dx = dest.tx - tile.tx, dy = dest.ty - tile.ty;
+		// Actor::movef rebases both walk offsets by four pixels per
+		// lift. Project the tile change the same way, or stepping onto
+		// and off a low object advances the gait twice in sudden jumps.
+		const int lift = 4 * (dest.tz - tile.tz);
+		tile = dest;
+		relit::rig::Point current{};
+		actor->get_walk_offset_f(now, current.x, current.y);
+		const auto delta   = relit::rig::Point{float(dx * c_tilesize - lift), float(dy * c_tilesize - lift)} + current - offset;
+		offset             = current;
+		const float facing = actor->get_dir_facing();
+		if (attack || !smooth || std::abs(dx) > 2 || std::abs(dy) > 2 || elapsed > 500) {
+			motion = relit::gait::Motion(facing);
+			return;
+		}
+		float goal = motion.target;
+		if (dx || dy) {
+			goal = std::round(std::atan2(float(dx), -float(dy)) * 4 / relit::gait::pi);
+		} else if (motion.still >= 65 && !actor->is_walk_offset(now)) {
+			goal = facing;
+		}
+		float distance_scale = scale;
+		if (shape == 502) {
+			distance_scale /= relit::creature::Hind::stride_scale(relit::gait::forward(goal));
+		}
+		motion.advance(delta * distance_scale, goal, float(elapsed), shape == 501);
+		redraw = true;
+	}
+};
+
+// One set of source art per species, invalidated with the world or shape
+// archive. Limit the RLE cache independently of the number of actors.
+struct Game_window::Creature_art {
+	using Pixels = relit::swing::Pixels;
+	int                                   shape;
+	std::array<const void*, 20>           source{};
+	std::unique_ptr<relit::creature::Art> art;
+
+	struct Slot {
+		int         id = -1;
+		Shape_frame frame;
+	};
+
+	std::array<Slot, 128> slots;
+
+	explicit Creature_art(int id) : shape(id) {}
+
+	bool prepare(Shape* original, const uint8* palette) {
+		using namespace relit::swing;
+		if (!original || original->get_from_patch() || original->get_modified() || original->get_num_frames() != 32 || !palette) {
+			return false;
+		}
+		std::array<const void*, 20> data{};
+		for (int i = 0; i < 20; i++) {
+			auto* f = original->get_frame(i + (i >= 10 ? 6 : 0));
+			if (!f || f->is_empty()) {
+				if (i % 10 < 3) {
+					return false;
+				}
+				continue;
+			}
+			if (!f->is_rle() || f->get_xleft() > origin - 2 || f->get_yabove() > origin - 2 || f->get_xright() >= size - origin - 2
+				|| f->get_ybelow() >= size - origin - 2) {
+				return false;
+			}
+			data[i] = f->get_data();
+		}
+		if (data == source && art) {
+			return true;
+		}
+		art    = std::make_unique<relit::creature::Art>(relit::creature::profile(shape, GAME_SI), palette);
+		source = data;
+		for (auto& slot : slots) {
+			slot.id = -1;
+		}
+		Image_buffer8 buf(size, size);
+		for (int i = 0; i < 20; i++) {
+			if (data[i]) {
+				buf.fill8(clear);
+				original->get_frame(i + (i >= 10 ? 6 : 0))->paint_rle(&buf, origin, origin);
+				Pixels p;
+				std::copy_n(buf.get_bits(), p.size(), p.begin());
+				art->add(i, p);
+			}
+		}
+		return true;
+	}
+
+	// Remove the working margin. The lighting pass measures height from
+	// the hot spot and the frame extents, especially on small creatures.
+	static Shape_frame encode(Pixels& p) {
+		using namespace relit::swing;
+		int l = origin, r = origin, t = origin, b = origin;
+		for (int i = 0; i < size * size; ++i) {
+			if (p[i] != clear) {
+				l = std::min(l, i % size);
+				r = std::max(r, i % size);
+				t = std::min(t, i / size);
+				b = std::max(b, i / size);
+			}
+		}
+		const int w = r - l + 1;
+		int       k = 0;
+		for (int y = t; y <= b; ++y) {
+			for (int x = l; x <= r; ++x) {
+				p[k++] = p[y * size + x];
+			}
+		}
+		return Shape_frame(p.data(), w, b - t + 1, origin - l, origin - t, true);
+	}
+
+	Shape_frame* draw(Travel& travel, int face, int local, int pose, int mode) {
+		using namespace relit::swing;
+		const bool    walking = travel.motion.active();
+		const bool    guard   = local == 3;
+		const int     phase   = travel.motion.cache_index();
+		constexpr int samples = relit::gait::samples;
+		const bool    attack  = pose >= attack_base;
+		const int     pair    = (pose - attack_base) / steps;
+		const int     step    = (pose - attack_base) % steps;
+		if (!walking && attack && !step) {
+			return nullptr;
+		}
+		const int id   = walking ? phase : 8 * samples + face * 4096 + pose + (attack && mode == 2 ? 2048 : 0);
+		Slot*     slot = id >= 0 ? &slots[(uint32(id) * 2654435761u) >> 25] : nullptr;
+		if (slot && slot->id == id) {
+			return &slot->frame;
+		}
+		if (!slot && !travel.redraw) {
+			return &travel.drawn;
+		}
+		Pixels pixels;
+		if (walking) {
+			const auto gait
+					= phase >= 0 ? relit::gait::walk(phase / samples, float(phase % samples) / samples) : travel.motion.pose;
+			pixels = art->walk(gait, guard);
+		} else {
+			if (attack) {
+				pixels = art->attack(face, pair / 10, pair % 10, step, mode);
+			} else {
+				pixels = art->idle(face, local, (pose - cycle_steps) % rest_steps);
+			}
+			if (face == 2 || face == 6) {
+				reflect(pixels);
+			}
+		}
+		if (slot) {
+			slot->frame = encode(pixels);
+			slot->id    = id;
+			return &slot->frame;
+		}
+		travel.drawn  = encode(pixels);
+		travel.redraw = false;
+		return &travel.drawn;
+	}
+};
+
+void Game_window::update_creatures() {
+	using namespace relit::swing;
+	const auto now    = Game::get_ticks();
+	const bool frozen = tqueue->is_paused() || is_time_stopped();
+	for (auto it = animated_creatures.begin(); it != animated_creatures.end();) {
+		const auto obj   = it->actor.lock();
+		auto*      actor = obj ? obj->as_actor() : nullptr;
+		const int  frame = actor ? actor->get_framenum() : -1;
+		const int  local = frame & 15;
+		TileRect   area{0, 0, 0, 0};
+		const bool cyclops = it->travel->shape == 501;
+		if (local <= (cyclops ? Actor::strike1_frame : Actor::strike2_frame) && creature_motion(actor)
+			&& actor->get_shapenum() == it->travel->shape && !actor->is_pos_invalid() && actor->get_map() == get_map()) {
+			int x, y;
+			get_shape_location(actor, x, y);
+			area = clip_to_paint(TileRect(x - origin, y - origin, size, size));
+		}
+		if (area.w <= 0 || area.h <= 0) {
+			add_dirty(it->last_area);
+			it = animated_creatures.erase(it);
+			continue;
+		}
+		const auto delta = now - it->tick;
+		it->tick         = now;
+		if (frozen && frame == it->frame) {
+			++it;
+			continue;
+		}
+		if (frame != it->frame) {
+			const int prior = it->frame & 15;
+			it->settling    = prior <= Actor::step_left_frame || (prior == Actor::ready_frame && local == Actor::standing);
+			it->age         = 0;
+		} else {
+			it->age += delta;
+		}
+		int next = -1;
+		if (!cyclops || local >= Actor::ready_frame) {
+			if (auto* seq = dynamic_cast<Frames_actor_action*>(actor->get_action())) {
+				next = seq->swing_pose(frame, tqueue->find_delay(actor, now), cyclops);
+			}
+		}
+		auto&      travel = *it->travel;
+		const bool moving = travel.motion.active();
+		travel.update(actor, frame_ticks, delta, next >= 0 || local > Actor::ready_frame, smooth_walk);
+		if (next < 0 && local <= Actor::ready_frame) {
+			next = rest_index(local, it->age, cyclops && it->settling);
+		}
+		if (moving || travel.motion.active() || next != it->pose || frame != it->frame) {
+			add_dirty(it->last_area);
+			add_dirty(area);
+		}
+		it->pose      = next;
+		it->frame     = frame;
+		it->last_area = area;
+		++it;
+	}
+}
+
+Shape_frame* Game_window::creature_frame(Actor* actor) {
+	using namespace relit::swing;
+	const int frame = actor->get_framenum(), local = frame & 15;
+	const int id = actor->get_shapenum();
+	if (local > (id == 501 ? Actor::strike1_frame : Actor::strike2_frame) || !creature_motion(actor)) {
+		return nullptr;
+	}
+	const auto it = std::find_if(animated_creatures.begin(), animated_creatures.end(), [actor](const Animated_creature& candidate) {
+		return candidate.actor.lock().get() == actor;
+	});
+	if (it == animated_creatures.end()) {
+		animated_creatures.push_back({actor->weak_from_this(), Game::get_ticks(), frame});
+		animated_creatures.back().travel = std::make_shared<Travel>(actor, frame_ticks);
+		return nullptr;
+	}
+	const int  mode   = Light_frame::get().swing_motion;
+	auto&      travel = *it->travel;
+	const bool moving = travel.motion.active();
+	if ((!moving && it->pose < 0) || it->frame != frame || mode > 2 || mode < 1) {
+		return nullptr;
+	}
+	if (id != travel.shape) {
+		return nullptr;
+	}
+	if (id != 501) {
+		auto found = std::find_if(creature_art.begin(), creature_art.end(), [id](const auto& bank) {
+			return bank->shape == id;
+		});
+		if (found == creature_art.end()) {
+			creature_art.push_back(std::make_shared<Creature_art>(id));
+			found = std::prev(creature_art.end());
+		}
+		auto& bank     = **found;
+		auto* original = Shape_manager::get_instance()->get_shapes().extract_shape(id);
+		if (!bank.prepare(original, get_win()->get_albedo_palette())) {
+			return nullptr;
+		}
+		return bank.draw(travel, actor->get_dir_facing(), local, it->pose, mode);
+	}
+	const bool resting = it->pose >= cycle_steps;
+	const int  segment = it->pose / steps, step = it->pose % steps;
+	if (!moving && !resting
+		&& ((segment == 3 && !step) || local < Actor::ready_frame || it->pose == key_pose[local - Actor::ready_frame])) {
+		return nullptr;
+	}
+	const bool front = (frame & 16) != 0, reflected = (frame & 32) != 0;
+	auto&      shapes = Shape_manager::get_instance()->get_shapes();
+	auto*      shape  = shapes.extract_shape(501);
+	if (!shape || shape->get_from_patch() || shape->get_modified() || shape->get_num_frames() != 32) {
+		return nullptr;
+	}
+
+	// The two games use the same art. Invalidate the bounded set of RLE
+	// frames when the shape archive changes. Keep each frame stable for
+	// the depth renderer's per-frame cache.
+	struct Cycle {
+		Sources                                                                  src;
+		relit::gait::Art                                                         gait;
+		std::array<const void*, 7>                                               data{};
+		std::array<std::unique_ptr<Shape_frame>, 2 * (pose_count + cycle_steps)> poses;
+	};
+
+	static Cycle cycles[2];
+	// Build only the stride samples that are actually painted. A change to
+	// either source invalidates the diagonal poses as well.
+	static std::array<std::unique_ptr<Shape_frame>, 8 * relit::gait::samples> strides;
+	for (int face = 0; face < 2; ++face) {
+		if (!moving && face != int(front)) {
+			continue;
+		}
+		auto&                      cycle   = cycles[face];
+		const int                  base    = face * 16;
+		constexpr int              left[]  = {53, 54, 52, 54, 56, 61, 54, 55, 55, 52, 52, 55, 59, 52};
+		constexpr int              above[] = {48, 52, 51, 53, 52, 52, 63, 44, 48, 50, 50, 50, 50, 48};
+		std::array<const void*, 7> data;
+		for (int i = 0; i < 7; ++i) {
+			auto*     f = shape->get_frame(base + i);
+			const int j = face * 7 + i;
+			if (!f || !f->is_rle() || f->is_empty() || f->get_xleft() != left[j] || f->get_yabove() != above[j]) {
+				return nullptr;
+			}
+			data[i] = f->get_data();
+		}
+		if (cycle.data != data) {
+			travel.redraw = true;
+			cycle.data    = data;
+			cycle.poses   = {};
+			strides       = {};
+			Image_buffer8 buf(size, size);
+			for (int i = 0; i < 7; ++i) {
+				buf.fill8(clear);
+				shape->get_frame(base + i)->paint_rle(&buf, origin, origin);
+				auto& pixels = i < 3 ? cycle.gait.keys[i] : cycle.src[i - 3];
+				std::copy_n(buf.get_bits(), size * size, pixels.begin());
+			}
+			cycle.gait.keys[Actor::ready_frame] = cycle.src[0];
+			cycle.gait.prepare();
+		}
+	}
+	if (moving) {
+		const int index = travel.motion.cache_index();
+		if (index >= 0) {
+			auto& pose = strides[index];
+			if (!pose) {
+				constexpr int n = relit::gait::samples;
+				auto pixels = relit::gait::draw(cycles[1].gait, cycles[0].gait, relit::gait::walk(index / n, float(index % n) / n));
+				pose        = std::make_unique<Shape_frame>(pixels.data(), size, size, origin, origin, true);
+			}
+			return pose.get();
+		}
+		if (travel.redraw) {
+			auto pixels   = relit::gait::draw(cycles[1].gait, cycles[0].gait, travel.motion.pose, local == Actor::ready_frame);
+			travel.drawn  = Shape_frame(pixels.data(), size, size, origin, origin, true);
+			travel.redraw = false;
+		}
+		return &travel.drawn;
+	}
+	auto& cycle = cycles[front];
+	// The two shutter settings share every idle and walking pose.
+	const int index  = (!resting && mode == 2 ? pose_count : 0) + it->pose;
+	auto&     result = cycle.poses[index * 2 + reflected];
+	if (!result) {
+		auto pixels
+				= resting ? rest(local == 3 ? cycle.src[0] : cycle.gait.keys[local], front, local, (it->pose - cycle_steps) % rest_steps)
+						  : relit::swing::render(cycle.src, front, segment, step, mode);
+		if (reflected) {
+			relit::swing::reflect(pixels);
+		}
+		result = std::make_unique<Shape_frame>(pixels.data(), size, size, origin, origin, true);
+	}
+	return result.get();
+}
+
 /*
  *  Once a frame, before painting: people walking are repainted where they
  *  were drawn and where they're drawn now, and the view moves with the
@@ -1579,6 +2004,9 @@ void Game_window::scroll_view_pixels(int dx, int dy) {
 void Game_window::update_smooth_walk(Uint32 now) {
 	if (!smooth_walk || !main_actor) {
 		frame_ticks = now;
+		if (!animated_creatures.empty()) {
+			update_creatures();
+		}
 		return;
 	}
 	auto mark = [&](bool drop_done) {
@@ -1690,6 +2118,9 @@ void Game_window::update_smooth_walk(Uint32 now) {
 		}
 	}
 	mark(true);    // Where they're drawn now.
+	if (!animated_creatures.empty()) {
+		update_creatures();
+	}
 }
 
 /*
@@ -1995,8 +2426,8 @@ void Game_window::get_shape_location(const Game_object* obj, int& x, int& y, int
 	if (aboard) {
 		y -= hover_bob;
 	}
-	// Shaking in a hit-stop as a heavy blow lands.
-	x += Tactical::shake_offset(obj, frame_ticks);
+	// Render-only reactions also move the weapon and the hit rectangle.
+	Tactical::apply_reaction(obj, frame_ticks, x, y);
 	x -= scrolltx_lo;
 	y -= scrollty_lo;
 	// The land raised (terrain.h): drawn up the screen by its height.  (Not
@@ -2169,12 +2600,14 @@ void Game_window::write(bool nopaint) {
 		shape_man->paint_text(0, Strings::SavingGame(), centre_x - text_width / 2, centre_y - text_height);
 		show(true);
 	}
-	for (auto* map : maps) {
-		if (map) {
-			map->write_ireg();    // Write ireg files.
+	World_editor::write_base([this]() {
+		for (auto* map : maps) {
+			if (map) {
+				map->write_ireg();    // Write ireg files.
+			}
 		}
-	}
-	write_npcs();              // Write out npc.dat.
+		write_npcs();              // Write out npc.dat.
+	});
 	usecode->write();          // Usecode.dat (party, global flags).
 	Notebook_gump::write();    // Write out journal.
 	write_gwin();              // Write our data.
@@ -2237,6 +2670,7 @@ void Game_window::write_gwin() {
 	gout.write1(infravision_active ? 1 : 0);
 	Tactical::write(gout);    // Standing orders (tactical combat).
 	Respawn::write(gout);     // Remembered defeats.
+	World_editor::write_world(gout);
 	if (!gout.good()) {
 		throw file_write_exception(GWINDAT);
 	}
@@ -2313,6 +2747,7 @@ void Game_window::read_gwin() {
 	}
 	Tactical::read(gin);    // Standing orders, applied once the NPCs exist.
 	Respawn::read(gin);     // Remembered defeats (keyed by egg position).
+	World_editor::read_world(gin);
 }
 
 /*
@@ -2492,10 +2927,12 @@ void Game_window::start_actor_alt(
 
 	Tile_coord start = main_actor->get_tile();
 	int        dir;
+	Tile_coord neighbours[8];
 	const bool checkdrop = (main_actor->get_type_flags() & MOVE_LEVITATE) == 0;
 
 	for (dir = 0; dir < 8; dir++) {
-		Tile_coord dest = start.get_neighbor(dir);
+		Tile_coord& dest = neighbours[dir];
+		dest = start.get_neighbor(dir);
 		blocked[dir]    = main_actor->is_blocked(dest, &start, main_actor->get_type_flags());
 		if (checkdrop && abs(start.tz - dest.tz) > 1) {
 			blocked[dir] = true;
@@ -2503,6 +2940,17 @@ void Game_window::start_actor_alt(
 	}
 
 	dir = Get_direction_NoWrap(ay - winy, winx - ax);
+
+	// Steer around a moving actor just as around a blocked tile.
+	// Only the intended direction and the two alternatives can be used.
+	if (!blocked[dir]) {
+		blocked[dir] = actor_space::blocked(main_actor, neighbours[dir]);
+	}
+	if (blocked[dir]) {
+		for (int side : {(dir + 1) % 8, (dir + 7) % 8}) {
+			blocked[side] = blocked[side] || actor_space::blocked(main_actor, neighbours[side]);
+		}
+	}
 
 	// Don't redirect a whole walking segment around a companion who can
 	// step aside. The actual step still has to clear the occupied tile.
@@ -2624,6 +3072,9 @@ void Game_window::start_actor(
 		int winx, int winy,    // Mouse position to aim for.
 		int speed              // Msecs. between frames.
 ) {
+	if (World_editor::paused()) {
+		return;    // Ignore held movement input while composing the scene.
+	}
 	if (main_actor->Actor::get_flag(Obj_flags::asleep)) {
 		return;    // Zzzzz....
 	}
@@ -2738,6 +3189,26 @@ void Game_window::stop_actor() {
 	}
 }
 
+// Keep the Avatar's first step open after a party teleport. Check both
+// tiles along each spoke so a wall cannot split the party on arrival.
+static Tile_coord party_arrival(Actor* person, const Tile_coord& centre) {
+	const actor_space::Nearby group(person);
+	for (int dir : {5, 3, 7, 1, 4, 0, 6, 2}) {
+		auto spot = centre;
+		for (int step = 1; step <= 2; ++step) {
+			spot = Map_chunk::find_spot(spot.get_neighbor(dir), 0, person->get_shapenum(), person->get_framenum(), 1);
+			if (spot.tx < 0 || std::abs(spot.tz - centre.tz) > 1) {
+				break;
+			}
+			if (step == 2 && group.party_gap(spot) >= 1 && !actor_space::blocked(person, spot, -1, true)) {
+				return spot;
+			}
+		}
+	}
+	// Tight interiors may only have adjacent landing tiles.
+	return Map_chunk::find_spot(centre, 8, person->get_shapenum(), person->get_framenum(), 1);
+}
+
 /*
  *  Teleport the party.
  */
@@ -2773,7 +3244,7 @@ void Game_window::teleport_party(
 		if (person && !person->is_dead() && person->get_schedule_type() != Schedule::wait
 			&& (person->can_act() || no_status_check)) {
 			person->set_action(nullptr);
-			const Tile_coord t1 = Map_chunk::find_spot(t, 8, person->get_shapenum(), person->get_framenum(), 1);
+			const Tile_coord t1 = party_arrival(person, t);
 			if (t1.tx != -1) {
 				person->move(t1, newmap);
 				person->change_frame(person->get_dir_framenum(Actor::standing));
@@ -3033,11 +3504,11 @@ void Game_window::show_items(
 		// Combat and an NPC?
 		if (in_combat() && Combat::mode != Combat::original && npc) {
 			char      buf[128];
-			const int chance = Combat::mode == Combat::tactical && !npc->is_in_party() && npc != main_actor
-									   ? Tactical::hit_chance(Tactical::attacker_for_info(), npc)
-									   : -1;
-			if (chance >= 0) {
-				snprintf(buf, sizeof(buf), " (%d hp, %d%% to hit)", npc->get_property(Actor::health), chance);
+			const auto hint = Combat::mode == Combat::tactical && !npc->is_in_party() && npc != main_actor
+									  ? Tactical::attack_hint(Tactical::attacker_for_info(), npc)
+									  : std::string{};
+			if (!hint.empty()) {
+				snprintf(buf, sizeof(buf), " (%d hp, %s)", npc->get_property(Actor::health), hint.c_str());
 			} else {
 				snprintf(buf, sizeof(buf), " (%d)", npc->get_property(Actor::health));
 			}
@@ -3283,6 +3754,9 @@ void Game_window::double_clicked(
 				combat = false;
 				main_actor->set_target(obj);
 				toggle_combat();
+				if (Tactical::enabled() && npc) {
+					Tactical::give_order(main_actor, Combat_order::attack, npc);
+				}
 				return;
 			}
 		}
@@ -3619,7 +4093,7 @@ void Game_window::stop_arresting() {
 
 void Game_window::attack_avatar(
 		int create_guards,    // # of extra guards to create.
-		int align) {
+		int align, Actor* aggressor) {
 	if (armageddon) {
 		return;
 	}
@@ -3641,11 +4115,25 @@ void Game_window::attack_avatar(
 	Actor_vector nearby;    // See if someone is nearby.
 	main_actor->find_nearby_actors(nearby, c_any_shapenum, 20, 0x28);
 	for (auto& npc : nearby) {
-		if (npc->can_act() && !npc->is_in_party() && npc->is_sentient()
-			&& ((npc->get_shapenum() == gshape && !in_dungeon) || align == npc->get_effective_alignment()) &&
-			// Only if can get there.
-			Fast_pathfinder_client::is_grabable(npc, main_actor)) {
-			npc->set_target(main_actor, true);
+		const bool guard = npc->get_shapenum() == gshape && !in_dungeon;
+		if (!npc->can_act() || npc->is_in_party() || !npc->is_sentient() || (!guard && align != npc->get_effective_alignment())) {
+			continue;
+		}
+		// A cry for help recruits free fighters. Leave a valid fight alone,
+		// especially while a helper is in the middle of a swing.
+		auto*      current = npc->get_target();
+		const bool rally   = aggressor || align == Actor::evil || align == Actor::chaotic;
+		if (rally && !guard && current && current->get_map() == get_map()
+			&& (!current->get_flag(Obj_flags::invisible) || npc->can_see_invisible())
+			&& (!current->as_actor() || !current->as_actor()->is_dead())) {
+			continue;
+		}
+		// Guards and scripted alarms still pursue the Avatar.
+		Actor* threat = !guard && aggressor ? aggressor : main_actor;
+		if (threat != npc && !threat->is_dead() && threat->get_map() == get_map()
+			&& (!threat->get_flag(Obj_flags::invisible) || npc->can_see_invisible())
+			&& Fast_pathfinder_client::is_grabable(npc, threat)) {
+			npc->set_target(threat, true);
 			if (++numhelpers >= maxhelpers) {
 				break;
 			}
@@ -3663,6 +4151,11 @@ void Game_window::attack_avatar(
  */
 
 void Game_window::get_focus() {
+	// Only release a pause acquired by lose_focus(). Duplicate focus events
+	// and scripted runs can otherwise consume an editor or dialog pause.
+	if (focus) {
+		return;
+	}
 	cout << "Game resumed" << endl;
 	Audio::get_ptr()->resume_audio();
 	focus = true;
@@ -3746,7 +4239,9 @@ void Game_window::setup_game(bool map_editing) {
 		string yn;    // Override from config. file.
 		// Skip intro. scene?
 		config->value("config/gameplay/skip_intro", yn, "no");
-		if (yn == "yes") {
+		// A fresh builder session must accept input immediately, before
+		// Trinsic's opening conversation can claim the mouse.
+		if (yn == "yes" || (SDL_getenv("RELIT_WORLD_PROJECT") && SDL_getenv("RELIT_LAYER_BASE"))) {
 			usecode->set_global_flag(Usecode_machine::did_first_scene, true);
 		}
 
@@ -3816,6 +4311,9 @@ void Game_window::setup_game(bool map_editing) {
 	}
 
 	Party_talk_timer::start();    // Companions' idle talk (patch usecode).
+	if (!map_editing) {
+		Townsfolk::ensure();    // Extra townspeople from data/townsfolk.txt, if missing.
+	}
 	Tactical::restore_orders();    // Standing orders from the save, now that the NPCs exist.
 
 	// Set palette for time-of-day.

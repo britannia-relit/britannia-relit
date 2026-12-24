@@ -22,6 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #include "Gamemenu_gump.h"
+#include "worldeditor.h"
 
 #include "AudioOptions_gump.h"
 #include "File_gump.h"
@@ -88,6 +89,11 @@ Gamemenu_gump::Gamemenu_gump() : Modal_gump(nullptr, -1) {
 	createButtons();
 }
 
+void Gamemenu_gump::world_manager() {
+	World_editor::request_manager();
+	done = true;
+}
+
 void Gamemenu_gump::createButtons() {
 	int y                      = 0;
 	int margin                 = 4;
@@ -102,6 +108,10 @@ void Gamemenu_gump::createButtons() {
 	if (!gwin->is_in_exult_menu()) {
 		buttons[id_load_save] = std::make_unique<Gamemenu_button>(
 				this, &Gamemenu_gump::loadsave, Strings::LoadSaveGame(), margin, yForRow(y++), preferred_button_width, 11);
+		if (World_editor::layered()) {
+			buttons[id_world] = std::make_unique<Gamemenu_button>(
+					this, &Gamemenu_gump::world_manager, "World Manager", margin, yForRow(y++), preferred_button_width, 11);
+		}
 	}
 	buttons[id_video_options] = std::make_unique<Gamemenu_button>(
 			this, &Gamemenu_gump::video_options, Strings::VideoOptions(), margin, yForRow(y++), preferred_button_width, 11);
@@ -145,7 +155,7 @@ void Gamemenu_gump::createButtons() {
 //++++++ IMPLEMENT RETURN_TO_MENU!
 void Gamemenu_gump::quit(bool return_to_menu) {
 	ignore_unused_variable_warning(return_to_menu);
-	if (!Yesno_gump::ask(Strings::Doyoureallywanttoquit_())) {
+	if (!Yesno_gump::ask(Strings::Doyoureallywanttoquit_()) || !World_editor::confirm_quit()) {
 		return;
 	}
 	quitting_time = QUIT_TIME_YES;

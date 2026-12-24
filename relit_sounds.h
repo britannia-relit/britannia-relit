@@ -24,16 +24,22 @@
 #include <string>
 
 class Actor;
+class Game_object;
+class Tile_coord;
 
 /*
- *  Sounds of our own: thunder, footsteps,
+ *  Sounds of our own: thunder, footsteps, bird wings and forest birdsong,
  *  the sleep time-lapse, the flying carpet, tactical combat's pause and slow
  *  motion, a ship under way.  Each is a few takes, <DATA>/relit_sounds/
  *  <name>_<n>.ogg (n from 0), one picked at random each time (never the
  *  same twice running).  At the sound effects' volume; config
- *  config/audio/effects/relit_sounds (yes) and .../footsteps (no).
+ *  config/audio/effects/relit_sounds (yes) and .../footsteps (on by default in unmodded Black Gate and Serpent Isle).
  */
 namespace Relit_sounds {
+	// Shared world effects use the original games' terrain and creature IDs.
+	bool supported_game();
+	bool is_wolf(int shape);
+
 	// Is there a take of 'name'?
 	bool have(const std::string& name);
 
@@ -45,11 +51,53 @@ namespace Relit_sounds {
 	void loop(const std::string& name, int volume);
 	void stop_loop(const std::string& name);
 
-	// 'act' has just stepped onto a new tile: a footstep every other tile,
-	// for the Avatar and the party, by what the ground is.
+	// Avoid starting a second ambient loop during dialogue.
+	bool exploration_ambience_playing();
+
+	// These loops supply their own outdoor bird and insect ambience.
+	bool outdoor_ambience_playing();
+	bool skara_brae_playing();
+
+	// Use the seasonal clock even if HD lighting is disabled.
+	bool nighttime();
+	void tree_sounds(const Tile_coord* perch, bool dense, bool fair);
+
+	// Played instruments are local world sounds, independent of the score.
+	bool play_instrument(Game_object* obj, int track);
+	bool musician_playing(Game_object* obj, bool start);
+
+	// One arrival call for a newly placed pack.
+	void wolf_spawned(Actor* wolf);
+	// Interrupt any nearby howl as soon as a wolf starts its strike.
+	void wolf_attack();
+	void wolf_down(const Actor* wolf);
+
+	// A snake strikes even when its bite misses.
+	bool snake_strike(const Actor* snake);
+
+	// Replace the scheduled weapon sound only when the jet has its own audio.
+	bool has_dragon_jet(const Actor* dragon);
+	void dragon_jet(const Actor* dragon);
+
+	// A sitting frog on a nearby bank, positioned at its drawn tile.
+	bool frog_ribbit(const Tile_coord& source, int distance);
+	// Leave a short gap before the next background cricket chirp.
+	bool frog_recently_called();
+
+	// Nearby attacks briefly quiet outdoor wildlife. Combat layers follow
+	// actual contact, independently of tactical pause and hit-stop settings.
+	void disturbance(const Tile_coord& source);
+	bool wildlife_quiet(Tile_coord* source = nullptr);
+	void heavy_hit(const Actor* target, bool bone);
+	void reset_combat();
+
+	// A tile movement. Use the Avatar's cadence for the party.
 	void footstep(const Actor* act);
 
-	// Once a frame: a ship or the flying carpet under way loops its sound
+	// Check the Avatar’s final pose after smooth walking adjusts sideways strides.
+	void update_footsteps();
+
+	// A moving ship or carpet loops its sound
 	// ("ship", "carpet"), and stops it a moment after it stops.
 	void update();
 

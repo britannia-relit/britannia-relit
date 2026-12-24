@@ -456,16 +456,20 @@ void BG_Game::play_intro() {
 	audio->cancel_streams();
 }
 
-File_spec BG_Game::get_sfx_subflex() {
-	if (Audio::have_sblaster_sfx(BLACK_GATE)) {
-		return File_spec{game->get_resource("files/gameflx").str, EXULT_BG_FLX_INTROSFX_SB_FLX};
+static void intro_sound(const char* key, int original) {
+	Audio* audio = Audio::get_ptr();
+	if (audio->using_relit_sfx()) {
+		const std::string cue = std::string("intro/") + key;
+		const int sample = Audio::action_sfx(cue, -1);
+		if (sample < 0) {
+			audio->missing_sfx(cue);
+			return;
+		}
+		audio->play_sound_effect(sample);
+		return;
 	}
-	// TODO: MIDI SFX
-	// if (audio->have_midi_sfx()) {
-	// 	return File_spec{game->get_resource("files/gameflx").str,
-	// EXULT_BG_FLX_INTROSFX_MTIDI_FLX};
-	// }
-	return File_spec{game->get_resource("files/gameflx").str, EXULT_BG_FLX_INTROSFX_MT32_FLX};
+	const int index = Audio::have_sblaster_sfx(BLACK_GATE) ? EXULT_BG_FLX_INTROSFX_SB_FLX : EXULT_BG_FLX_INTROSFX_MT32_FLX;
+	audio->play_sound_effect(File_spec{game->get_resource("files/gameflx").str, index}, original);
 }
 
 void BG_Game::scene_lord_british() {
@@ -760,7 +764,7 @@ void BG_Game::scene_guardian() {
 
 	try {
 		Uint32          ticks;
-		const File_spec sfxfile = get_sfx_subflex();
+
 		{
 			// create buffer containing a blue 'plasma' screen
 			const unique_ptr<Image_buffer> plasma(win->create_buffer(win->get_full_width(), win->get_full_height()));
@@ -772,7 +776,7 @@ void BG_Game::scene_guardian() {
 			pal->apply();
 
 			// play static SFX
-			Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_STATIC1_WAV);
+			intro_sound("static1", INTROSFX_MT32_FLX_INTRO_MT_STATIC1_WAV);
 
 			//
 			// Show some "static" alternating with the blue plasma
@@ -792,7 +796,7 @@ void BG_Game::scene_guardian() {
 				}
 			}
 
-			Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_STATIC2_WAV);
+			intro_sound("static2", INTROSFX_MT32_FLX_INTRO_MT_STATIC2_WAV);
 
 			win->put(plasma.get(), win->get_start_x(), win->get_start_y());
 			win->ShowFillGuardBand();
@@ -808,7 +812,7 @@ void BG_Game::scene_guardian() {
 				}
 			}
 
-			Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_STATIC3_WAV);
+			intro_sound("static3", INTROSFX_MT32_FLX_INTRO_MT_STATIC3_WAV);
 
 			win->put(plasma.get(), win->get_start_x(), win->get_start_y());
 			win->ShowFillGuardBand();
@@ -839,7 +843,7 @@ void BG_Game::scene_guardian() {
 		// First 'popup' (sh. 0x21)
 		//
 
-		Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN1_WAV);
+		intro_sound("guardian1", INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN1_WAV);
 
 		{
 			Shape_frame*                   s = shapes.get_shape(0x21, 0);
@@ -854,7 +858,7 @@ void BG_Game::scene_guardian() {
 		//
 		// Second 'popup' (sh. 0x22)
 		//
-		Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN2_WAV);
+		intro_sound("guardian2", INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN2_WAV);
 
 		{
 			Shape_frame*                   s = shapes.get_shape(0x22, 0);
@@ -869,7 +873,7 @@ void BG_Game::scene_guardian() {
 		//
 		// Successful 'popup' (sh. 0x23)
 		//
-		Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN3_WAV);
+		intro_sound("guardian3", INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN3_WAV);
 
 		{
 			Shape_frame*                   s = shapes.get_shape(0x23, 0);
@@ -1047,7 +1051,7 @@ void BG_Game::scene_guardian() {
 			}
 
 			// G. disappears again (sp. 0x23 again)
-			Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN4_WAV);
+			intro_sound("guardian4", INTROSFX_MT32_FLX_INTRO_MT_GUARDIAN4_WAV);
 
 			{
 				Shape_frame*                   s = shapes.get_shape(0x23, 0);
@@ -1071,7 +1075,7 @@ void BG_Game::scene_guardian() {
 		//
 		// More static
 		//
-		Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_OUTSTATIC_WAV);
+		intro_sound("outstatic", INTROSFX_MT32_FLX_INTRO_MT_OUTSTATIC_WAV);
 
 		ticks = SDL_GetTicks();
 		while (true) {
@@ -1088,7 +1092,7 @@ void BG_Game::scene_guardian() {
 		//
 		// White dot
 		//
-		Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_OUTNOISE_WAV);
+		intro_sound("outnoise", INTROSFX_MT32_FLX_INTRO_MT_OUTNOISE_WAV);
 
 		Shape_frame*                   s = shapes.get_shape(0x14, 0);
 		const unique_ptr<Image_buffer> backup(win->create_buffer(s->get_width() + 2, s->get_height() + 2));
@@ -1220,8 +1224,8 @@ namespace {    // anonymous
 				if (!playedStaticSFX) {
 					playedStaticSFX = true;
 					// play static SFX
-					const File_spec sfxfile = BG_Game::get_sfx_subflex();
-					Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_MONITORSLAP_WAV);
+
+					intro_sound("monitorslap", INTROSFX_MT32_FLX_INTRO_MT_MONITORSLAP_WAV);
 				}
 			}
 			staticScreen->fill_static(0, 7, 15);
@@ -1414,8 +1418,7 @@ void BG_Game::scene_moongate() {
 	sman->paint_shape(centerx, centery + 50, shapes.get_shape(0x19, 0));
 	pal->fade_in(c_fade_in_time);
 
-	const File_spec sfxfile = get_sfx_subflex();
-	Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_MOONGATE_WAV);
+	intro_sound("moongate", INTROSFX_MT32_FLX_INTRO_MT_MOONGATE_WAV);
 
 	// TODO: fade in screen while text is onscreen
 
@@ -1472,7 +1475,7 @@ void BG_Game::scene_moongate() {
 	const int zw = 5;
 	const int zh = 4;
 
-	Audio::get_ptr()->play_sound_effect(sfxfile, INTROSFX_MT32_FLX_INTRO_MT_SHOT_WAV);
+	intro_sound("shot", INTROSFX_MT32_FLX_INTRO_MT_SHOT_WAV);
 
 	uint32 next_ticks = SDL_GetTicks() + 10;
 	for (int i = 159; i >= 0; i--) {

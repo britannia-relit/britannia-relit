@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "AudioMixer.h"
 
 #include "AudioChannel.h"
+#include "CaveReverb.h"
 #include "Configuration.h"
 #include "Midi.h"
 #include "MidiDriver.h"
@@ -130,6 +131,8 @@ AudioMixer::AudioMixer(int sample_rate_, bool stereo_, int num_channels_)
 			stereo      = obtained.channels == 2;
 
 			internal_buffer.resize(samples * 2);
+			world_buffer.resize(internal_buffer.size());
+			cave = std::make_unique<CaveReverb>(sample_rate);
 			for (int i = 0; i < num_channels_; i++) {
 				channels.emplace_back(sample_rate, stereo);
 			}
@@ -168,12 +171,16 @@ void AudioMixer::reset() {
 		channel.stop();
 	}
 
+	setSpace(Space::open);
+	focus = 0;
+	cave->clear();
 	if (stream) {
 		SDL_FlushAudioStream(stream);
 	}
 }
 
-sint32 AudioMixer::playSample(AudioSample* sample, int loop, int priority, bool paused, uint32 pitch_shift_, int lvol, int rvol) {
+sint32 AudioMixer::playSample(
+		AudioSample* sample, int loop, int priority, bool paused, uint32 pitch_shift_, int lvol, int rvol, SoundGroup group) {
 	if (!audio_ok || channels.empty()) {
 		return -1;
 	}
@@ -193,7 +200,21 @@ sint32 AudioMixer::playSample(AudioSample* sample, int loop, int priority, bool 
 		} else {
 			++id_counter;
 		}
-		it->playSample(sample, loop, priority, paused, pitch_shift_, lvol, rvol, id_counter);
+		// Keep every onset on the contact tick. Make space for simultaneous
+		// hits according to how close the other sources are to the listener.
+		if (group == SoundGroup::impact || group == SoundGroup::breath || group == SoundGroup::spell) {
+			int load = 0;
+			for (const auto& channel : channels) {
+				if (channel.isPlaying() && !channel.isPaused() && channel.getGroup() == group
+					&& channel.getPlaybackPosition() < (group == SoundGroup::breath ? 450u : 75u)) {
+					load += channel.proximity();
+				}
+			}
+			const int divisor = 256 + load * (group == SoundGroup::breath ? 144 : 102) / 256;
+			lvol = lvol * 256 / divisor;
+			rvol = rvol * 256 / divisor;
+		}
+		it->playSample(sample, loop, priority, paused, pitch_shift_, lvol, rvol, id_counter, group);
 		return id_counter;
 	}
 	return -1;
@@ -431,6 +452,7 @@ void AudioMixer::sdlAudioCallback(void* userdata, SDL_AudioStream* stream, int l
 	// just in case...
 	if (newlen > mixer->internal_buffer.size()) {
 		mixer->internal_buffer.resize(newlen);
+		mixer->world_buffer.resize(newlen);
 	}
 	if (len == 0) {
 		return;
@@ -459,10 +481,49 @@ void AudioMixer::MixAudio(sint16* stream, uint32 bytes) {
 	if (midi) {
 		midi->produceSamples(stream, bytes);
 	}
-	for (auto& channel : channels) {
-		if (channel.isPlaying()) {
-			channel.resampleAndMix(stream, bytes);
+	const auto space = acoustics.load(std::memory_order_relaxed);
+	const bool room  = space != Space::open || cave->active();
+	if (room) {
+		std::memset(world_buffer.data(), 0, bytes);
+	}
+	const int count  = stereo ? 2 : 1;
+	const int frames = bytes / (count * sizeof(sint16));
+	// Fast attack and ~220 ms recovery. Use the loudest nearby transient,
+	// so a whole volley cannot mute the battlefield. No game-thread queries.
+	const int release = std::max(1, int(256000LL * frames / (220 * sample_rate)));
+	focus = std::max(0, focus - release);
+	for (const auto& channel : channels) {
+		if (!channel.isPlaying() || channel.isPaused()) {
+			continue;
 		}
+		const auto kind = channel.getGroup();
+		if ((kind == SoundGroup::impact || kind == SoundGroup::spell) && channel.getPlaybackPosition() < 55) {
+			int left, right;
+			channel.getVolume(left, right);
+			focus = std::max(focus, channel.proximity() * std::clamp(std::max(left, right), 0, 200) / 200);
+		}
+	}
+	for (auto& channel : channels) {
+		if (!channel.isPlaying() || channel.isPaused()) {
+			continue;
+		}
+		const auto kind = channel.getGroup();
+		// Speech and score have reserved priorities. Heartbeats are internal.
+		const bool dry = channel.getPriority() >= 128 || kind == SoundGroup::condition;
+		int gain = 256;
+		if (focus && !dry) {
+			if (kind == SoundGroup::presence || channel.getLoop() < 0) {
+				gain -= focus / 3;
+			} else if (kind == SoundGroup::swing || kind == SoundGroup::breath) {
+				gain -= focus / 5;
+			} else if ((kind == SoundGroup::impact || kind == SoundGroup::spell) && channel.getPlaybackPosition() > 90) {
+				gain -= focus / 4;
+			}
+		}
+		channel.resampleAndMix(room && !dry ? world_buffer.data() : stream, bytes, gain);
+	}
+	if (room) {
+		cave->mix(stream, world_buffer.data(), frames, count, space == Space::cave, space == Space::room);
 	}
 }
 

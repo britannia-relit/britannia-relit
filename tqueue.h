@@ -85,6 +85,7 @@ bool operator<(const Queue_entry& q1, const Queue_entry& q2) noexcept;
 class Time_queue {
 	using Temporal_sequence = std::list<Queue_entry>;
 	Temporal_sequence data;
+	uint32            paused_ticks = 0;    // Total time spent in completed pauses.
 	uint32            pause_time = 0;    // Time when paused.
 	int               paused     = 0;    // Count of calls to 'pause()'.
 
@@ -136,6 +137,13 @@ public:
 
 	// Activate entries that are 'due'.
 	void activate(uint32 curtime);
+
+	// Scaled simulation time excluding nested pauses.
+	uint32 active_ticks() const;
+
+	bool is_paused() const {
+		return paused != 0;
+	}
 
 	void pause(uint32 curtime) {    // Game paused.
 		if (!paused++) {

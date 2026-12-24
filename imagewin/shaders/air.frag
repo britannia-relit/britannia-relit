@@ -25,7 +25,7 @@ layout(location = 0) out vec4 o_color;
 
 layout(set = 2, binding = 0) uniform sampler2D u_src;        // Lit world with water.
 layout(set = 2, binding = 1) uniform sampler2D u_gbuf;       // Surface plane (game size).
-layout(set = 2, binding = 2) uniform sampler2D u_fx;         // Effects layer: palette index, 1 = none.
+layout(set = 2, binding = 2) uniform sampler2D u_fx;         // R: effect index (1 = none), G: sprite height for stereo.
 layout(set = 2, binding = 3) uniform sampler2D u_palette;
 layout(set = 2, binding = 4) uniform sampler2D u_occ0;    // Light visibility (lights 0-1 in B, A)...
 layout(set = 2, binding = 5) uniform sampler2D u_occ1;    // ...lights 2-5,
@@ -37,6 +37,7 @@ layout(set = 2, binding = 10) uniform sampler2D u_roof;   // Roof map (frame.gls
 
 #define HAS_ROOFS 1
 #define HAS_SUN_WINDOWS 1
+#define HAS_CAVE_MIST 1
 #include "frame.glsl"
 #define HAS_SWAY 1    // (u_index: trees swaying are met where they stand.)
 #include "trace.glsl"
@@ -74,7 +75,11 @@ float bspline(float x) {
  *  feathered.  Inside, the colour is the nearest pixel's, so the art stays
  *  crisp; in the feathered fringe it's the blurred colour around.
  */
-vec4 effect_at(vec2 pos, int palette_row) {
+vec4 effect_at(vec2 pos, int palette_row, out float height) {
+	// A glowing field belongs to the world. It can supply depth
+	// even when there is no separate spell sprite at this texel.
+	vec2 sample_ = texelFetch(u_fx, ivec2(floor(pos)), 0).rg;
+	height = sample_.g * 255.0;
 	ivec2 size   = ivec2(tex_size.xy);
 	vec2  p      = pos - 0.5;
 	ivec2 i0     = ivec2(floor(p));
@@ -97,15 +102,38 @@ vec4 effect_at(vec2 pos, int palette_row) {
 	if (cover <= 0.0) {
 		return vec4(0.0);
 	}
-	int  centre = int(texelFetch(u_fx, ivec2(floor(pos)), 0).r * 255.0 + 0.5);
+	// Only displace painted pixels. The blurred edge is light on
+	// the surface behind it, including inside the hole of a spell ring.
+	int centre = int(sample_.r * 255.0 + 0.5);
 	vec3 colour = centre != 255 ? to_linear(texelFetch(u_palette, ivec2(centre, palette_row), 0).rgb) : sum / cover;
 	return vec4(colour, clamp(cover / wsum * 1.6, 0.0, 1.0));
+}
+
+// A single RGB-D pixel can only carry one height. Follow the front of
+// the dense part of a plume or jet and keep transparent fringes close to
+// the receiving surface. Faint mist must not displace a whole building.
+void air_depth(inout float flight, float surface, float front, float opacity) {
+	if (front > surface && opacity > 0.10) {
+		flight = max(flight, mix(surface, front, smoothstep(0.10, 0.48, opacity)));
+	}
+}
+
+// Follow the same moving cell as the colour pass. Anchor each band to
+// the viewer's floor, so crossing a roof or tree never lifts a particle.
+// Only the stereo paths need to reject particles behind the visible surface.
+float precipitation(float coverage, float opacity, float altitude, float surface, inout float flight) {
+	if (coverage > 0.0 && fx2.z != 0.0) {
+		float front = 4.0 * roofs.w + altitude;
+		coverage *= smoothstep(surface, surface + 2.0, front);
+		air_depth(flight, surface, front, coverage * opacity);
+	}
+	return coverage;
 }
 
 // Project gravity along the screen diagonal. Each layer has its own
 // fall speed and takes a different amount of wind. Moving the sample
 // point by accumulated wind keeps the drops continuous through gusts.
-float rain_streaks(vec2 pos, float t, float amount) {
+float rain_streaks(vec2 pos, float t, float amount, float surface, float opacity, inout float flight) {
 	float sum = 0.0;
 	float pixel = view_rect.w / max(effects.w, 1.0);
 	vec2 travel = wind_travel();
@@ -130,7 +158,9 @@ float rain_streaks(vec2 pos, float t, float amount) {
 		float width = max(pixel * 0.4, 0.16 + 0.055 * layer);
 		float edge = 1.0 - smoothstep(max(width - 0.5 * pixel, 0.0), width + 0.5 * pixel, abs(d.x));
 		float body = smoothstep(-len, 0.55 * len, d.y) * (1.0 - smoothstep(0.6 * len, len, d.y));
-		sum += edge * body * density * (0.42 + 0.23 * layer);
+		float drop = edge * body * density * (0.42 + 0.23 * layer);
+		float altitude = 12.0 + 26.0 * layer + 16.0 * centre.x - 0.7071 * d.y;
+		sum += precipitation(drop, opacity, altitude, surface, flight);
 	}
 	return min(sum, 1.0);
 }
@@ -163,7 +193,7 @@ vec3 rain_light(vec2 pos, float z) {
  *  ground, where it fades.  Three layers: nearer ones are bigger and move
  *  faster across the screen.
  */
-float snowflakes(vec2 pos, float t, float amount) {
+float snowflakes(vec2 pos, float t, float amount, float surface, float opacity, inout float flight) {
 	float sum = 0.0;
 	for (int k = 0; k < 3; k++) {
 		float scale = 1.0 + 0.8 * float(k);
@@ -186,7 +216,9 @@ float snowflakes(vec2 pos, float t, float amount) {
 		float flat_  = 0.35 + 0.65 * abs(cos(t * 2.6 + seed * 9.0));    // Turning edge-on.
 		float radius = mix(1.2, 0.35, life);
 		float r      = length(d / vec2(1.0, flat_));
-		sum += (1.0 - smoothstep(radius * 0.45, radius, r)) * fade;
+		float flake = (1.0 - smoothstep(radius * 0.45, radius, r)) * fade;
+		float altitude = 3.0 + 25.0 * float(k) + (1.0 - life) * (26.0 + 12.0 * seed);
+		sum += precipitation(flake, opacity, altitude, surface, flight);
 	}
 	return min(sum, 1.0);
 }
@@ -201,7 +233,7 @@ float snowflakes(vec2 pos, float t, float amount) {
  */
 const vec2 GALE_DIR = vec2(0.9535, -0.3011);
 
-float driven_snow(vec2 pos, float t, float amount, float gale) {
+float driven_snow(vec2 pos, float t, float amount, float gale, float surface, float opacity, inout float flight) {
 	float sum = 0.0;
 	for (int k = 0; k < 4; k++) {
 		float scale = 1.0 + 0.6 * float(k);
@@ -228,7 +260,8 @@ float driven_snow(vec2 pos, float t, float amount, float gale) {
 		float dist   = length(vec2(max(abs(along) - len, 0.0), side));
 		// (Brightest at its head.)
 		float streak = (1.0 - smoothstep(r * 0.35, r, dist)) * mix(0.55, 1.0, smoothstep(-len, len, along));
-		sum += streak * (0.55 + 0.15 * float(k));
+		float altitude = 7.0 + 21.0 * float(k) + 18.0 * seed - along * fall / vl;
+		sum += precipitation(streak * (0.55 + 0.15 * float(k)), opacity, altitude, surface, flight);
 	}
 	return min(sum, 1.0);
 }
@@ -283,7 +316,7 @@ float spindrift(vec3 P, vec2 wp, float t) {
  *  somewhere else.  At world point P (wp its world
  *  texel).  0-1.
  */
-float snow_twirls(vec3 P, vec2 wp, float t) {
+float snow_twirls(vec3 P, vec2 wp, float t, float land, float blow, inout float flight) {
 	const float CELL  = 48.0;
 	vec2        drift = GALE_DIR * winter.y * 20.0;    // (Rolling along slower than the snow flies.)
 	float       sum   = 0.0;
@@ -325,7 +358,9 @@ float snow_twirls(vec3 P, vec2 wp, float t) {
 			float wisps = smoothstep(0.25, 0.6, noise(vec2(a * 2.0 + spin * 0.5, r * 0.6) + seed * 31.0));
 			float ring  = smoothstep(0.12 * R, 0.4 * R, r) * (1.0 - smoothstep(0.6 * R, R, r));
 			float fade  = smoothstep(0.0, 0.2, life) * (1.0 - smoothstep(0.6, 1.0, life)) * (s == 0 ? 1.0 : s == 1 ? 0.7 : 0.45);
-			sum += arms * wisps * ring * fade;
+			float spiral = arms * wisps * ring * fade;
+			air_depth(flight, land + P.z, land + h, spiral * blow);
+			sum += spiral;
 		}
 	}
 	return min(sum, 1.0);
@@ -341,7 +376,9 @@ float snow_twirls(vec3 P, vec2 wp, float t) {
  *  water streaming up it.  At the top it bursts into droplets that fall in
  *  arcs to the basin, with a little mist.
  */
-vec4 fountain_spray(vec2 pos, float zs, float time, vec4 F) {
+vec4 fountain_spray(vec2 pos, float zs, float time, vec4 F, inout float flight) {
+	bool luminous = F.w < 0.0;
+	F.w = abs(F.w);
 	const float H    = 17.0;    // Jet height.
 	const float TAU_ = 6.2831853;
 	vec2        base = F.xy - F.z;    // Foot of the jet on screen.
@@ -352,6 +389,9 @@ vec4 fountain_spray(vec2 pos, float zs, float time, vec4 F) {
 	vec3  L     = key_dir();
 	vec3  V     = vec3(0.57735);
 	vec3  amb   = sky.rgb + bounce.rgb;
+	if (luminous) {
+		amb += vec3(0.13, 0.89, 0.87) * (0.90 + 0.10 * sin(time * 1.6));
+	}
 	vec3  rgb   = vec3(0.0);
 	float alpha = 0.0;
 
@@ -376,11 +416,12 @@ vec4 fountain_spray(vec2 pos, float zs, float time, vec4 F) {
 		a *= 1.0 - smoothstep(0.8, 1.0, abs(n));
 		rgb   = c;
 		alpha = a;
+		air_depth(flight, zs, F.z + along + .70711 * radius * facing, a);
 	}
 
 	// The water falling back: thin streams arcing out from the top to the
 	// basin, flowing outward, breaking into drops as they fall.  Each
-	// stream's curve is followed in 14 straight pieces.
+	// stream's curve is followed in 10 straight pieces.
 	float land = F.w * 0.62;
 	vec3  lit  = amb + key_light() * 0.55;
 	for (int k = 0; k < 16; k++) {
@@ -389,15 +430,15 @@ vec4 fountain_spray(vec2 pos, float zs, float time, vec4 F) {
 		vec2  dir   = vec2(cos(ang), sin(ang));
 		vec2  prev  = (F.xy - F.z) - vec2(H);
 		float prevz = F.z + H;
-		for (int i = 1; i <= 14; i++) {
-			float u  = float(i) / 14.0;
+		for (int i = 1; i <= 10; i++) {
+			float u  = float(i) / 10.0;
 			float h  = H + 8.0 * u * (1.0 - u) - H * u * u;
 			vec3  p  = vec3(F.xy + dir * reach * u, F.z + h);
 			vec2  sp = p.xy - p.z;
 			vec2  ab = sp - prev;
 			float t  = clamp(dot(pos - prev, ab) / max(dot(ab, ab), 1e-4), 0.0, 1.0);
 			float dd = length(pos - (prev + ab * t));
-			float uu = (float(i) - 1.0 + t) / 14.0;
+			float uu = (float(i) - 1.0 + t) / 10.0;
 			float zz = mix(prevz, p.z, t);
 			if (dd < 0.9 && zz >= zs - 0.5) {
 				float w      = mix(0.65, 0.4, uu);
@@ -409,6 +450,7 @@ vec4 fountain_spray(vec2 pos, float zs, float time, vec4 F) {
 				a *= smoothstep(0.0, 0.06, uu);
 				rgb   = mix(rgb, lit, a);
 				alpha = max(alpha, a);
+				air_depth(flight, zs, zz + .45 * (1.0 - smoothstep(0.0, w, dd)), a);
 			}
 			prev  = sp;
 			prevz = p.z;
@@ -427,14 +469,17 @@ vec4 fountain_spray(vec2 pos, float zs, float time, vec4 F) {
 			float a = (1.0 - smoothstep(0.15, 0.55, dd)) * 0.6 * (1.0 - smoothstep(0.9, 1.0, u));
 			rgb     = mix(rgb, lit, a);
 			alpha   = max(alpha, a);
+			air_depth(flight, zs, p.z + sqrt(max(.0, .30 - dd * dd)), a);
 		}
 	}
 
 	// Mist round the burst at the top and the foot.
-	float mist = exp(-length(pos - (base - vec2(H))) * 0.28) * 0.4 + exp(-length(rel) * 0.45) * 0.18;
+	float burst = exp(-length(rel + H) * 0.28) * 0.4 * step(zs, F.z + H);
+	float mist = burst + exp(-length(rel) * 0.45) * 0.18 * step(zs, F.z + 1.0);
 	mist *= 0.7 + 0.3 * noise((pos + env2.zw) * 0.5 + vec2(time * 0.6, -time * 0.4));
 	rgb   = mix(rgb, amb + key_light() * 0.5, mist * (1.0 - alpha));
 	alpha = max(alpha, mist);
+	air_depth(flight, zs, F.z + H, min(mist, burst));
 	return vec4(rgb, clamp(alpha, 0.0, 0.9));
 }
 
@@ -510,7 +555,7 @@ vec3 spark_at(vec3 F, vec3 v, float t, vec2 W, float seed) {
 	return p;
 }
 
-vec3 embers(vec2 pos, float zs, float time) {
+vec3 embers(vec2 pos, float zs, float time, inout float flight) {
 	vec3 sum = vec3(0.0);
 	if (zs > env.w + 1.0) {
 		return sum;
@@ -539,7 +584,9 @@ vec3 embers(vec2 pos, float zs, float time) {
 			vec3  e    = vec3(lp.xy + (vec2(hash11(seed * 5.1), hash11(seed * 7.9)) - 0.5) * 6.0 + wav + W * life * 2.0, lp.z + h);
 			float d    = length(pos - (e.xy - e.z));
 			if (d < 1.0 && e.z >= zs) {
-				sum += spark_heat(0.4 + 0.6 * life) * (1.0 - smoothstep(0.2, 0.7, d)) * (1.0 - life) * 2.5;
+				float glow = (1.0 - smoothstep(0.2, 0.7, d)) * (1.0 - life);
+				air_depth(flight, zs, e.z, glow);
+				sum += spark_heat(0.4 + 0.6 * life) * glow * 2.5;
 			}
 		}
 		if (!big) {
@@ -579,6 +626,7 @@ vec3 embers(vec2 pos, float zs, float time) {
 			float wink = k > 0.75 ? step(0.35, fract(t * 23.0 + seed * 5.0)) : 1.0;    // Winking out.
 			float core = (1.0 - smoothstep(0.25, 0.75, d)) * mix(0.55, 1.0, u);
 			float halo = exp(-d * 1.4) * 0.35;
+			air_depth(flight, zs, mix(p0.z, p1.z, u), core * (1.0 - k * k) * wink);
 			sum += spark_heat(k) * (core * 3.2 + halo) * (1.0 - k * k) * wink;
 		}
 	}
@@ -591,7 +639,7 @@ vec3 embers(vec2 pos, float zs, float time) {
  *  falls and carried on the wind, fading where it lands.  Returns the
  *  colour and how much it covers.
  */
-vec4 falling_leaves(vec2 pos, float zs, bool foliage, float time) {
+vec4 falling_leaves(vec2 pos, float zs, bool foliage, float time, inout float flight) {
 	vec2 W    = wind();
 	vec2 cell = floor(pos);    // Pixel-sized leaves.
 	for (int i = 0; i < leaf_count(); i++) {
@@ -627,6 +675,7 @@ vec4 falling_leaves(vec2 pos, float zs, bool foliage, float time) {
 			if (hit && z >= zs - (foliage ? 14.0 : 0.5)) {
 				float alpha = smoothstep(0.0, 0.04, life) * (1.0 - smoothstep(fall + 2.5, cyc, t));
 				vec3  light = sky.rgb * 0.8 + bounce.rgb * 0.5 + key_light_up() * (0.25 + 0.55 * abs(spin));
+				air_depth(flight, zs, z, alpha);
 				return vec4(C.rgb * light * (0.75 + 0.35 * hash11(seed * 2.1)), alpha);
 			}
 		}
@@ -653,7 +702,7 @@ vec3 enchantment_ring(vec2 d, float radius, vec3 tint, float time) {
 
 // Sleep fields occupy a short column. Stretch along its projected
 // vertical, fading at the sides and against foreground surfaces.
-vec3 sleep_veil(vec2 rel, vec2 world, float radius, float time) {
+vec3 sleep_veil(vec2 rel, vec2 world, float radius, float time, float base, float zs, inout float flight) {
 	vec2 q = vec2(rel.x - rel.y, rel.x + rel.y) * 0.7071 / max(1.0, radius);
 	float edge = 1.0 - smoothstep(0.51, 1.27, length(q * vec2(1.05, 0.64)));
 	if (edge <= 0.0) {
@@ -666,11 +715,53 @@ vec3 sleep_veil(vec2 rel, vec2 world, float radius, float time) {
 	vec2 d = mod(flow, 7.0) - 1.5 - 4.0 * vec2(seed, hash12(cell + 3.7));
 	float twinkle = smoothstep(0.05, 1.0, sin(1.87 * time + seed * 32.0));
 	float star = max(exp(-dot(d, d) * 2.4), exp(-3.2 * abs(d.x * d.y) - length(d) * 0.68));
+	// Only the twinkling stars separate from the thin haze.
+	air_depth(flight, zs, base + 2.0 + 5.0 * seed, edge * star * twinkle);
 	vec3 fog = mix(vec3(0.024, 0.009, 0.094), vec3(0.20, 0.045, 0.32), smoothstep(0.2, 0.85, mist));
 	return edge * (fog + vec3(0.90, 0.65, 1.0) * star * twinkle);
 }
 
-vec3 magic_motes(vec2 pos, float zs, float time) {
+const int MOTE_UNICORN = 7;    // Magic_motes::Unicorn
+
+// A four-point glint with long, fine rays and a white core.
+float horn_star(vec2 d, float size) {
+	vec2 a = abs(d) / size;
+	return exp(-dot(a, a) * 2.8) + 0.72 * exp(-min(a.x, a.y) * 5.2 - max(a.x, a.y) * 0.43);
+}
+
+vec3 unicorn_sparks(vec2 rel, vec2 shaft, float time, float z, float surface, inout float flight) {
+	float visible = 1.0 - smoothstep(z + 0.5, z + 2.0, surface);
+	if (visible <= 0.0 || dot(rel, rel) > 324.0) {
+		return vec3(0.0);
+	}
+	// A gold thread running up the taper, with a brighter glint at the tip.
+	float t = clamp(dot(rel, shaft) / max(dot(shaft, shaft), 1.0), 0.0, 1.0);
+	vec2 offset = rel - shaft * t;
+	float beam = exp(-dot(offset, offset) / (0.65 + 1.25 * t));
+	float pulse = 0.5 + 0.5 * sin(time * 4.1);
+	float shine = smoothstep(0.3, 1.0, sin(8.0 * t + time * 5.0));
+	float star = horn_star(rel, 1.1 + 0.75 * pulse);
+	vec3 gold = vec3(1.0, 0.65, 0.18);
+	vec3 pearl = vec3(1.0, 0.94, 0.73);
+	vec3 light = gold * (beam * (0.65 + 1.25 * shine) + 0.24 * exp(-dot(rel, rel) / 28.0));
+	light += pearl * star * (1.4 + 2.0 * pulse);
+	air_depth(flight, surface, z, visible * max(star, beam));
+	// Pinpoints break away from the tip and rise in the view's diagonal.
+	for (int k = 0; k < 7; ++k) {
+		float seed = hash11(13.7 + float(k) * 7.31);
+		float age = fract(time * (0.67 + 0.38 * seed) + float(k) / 7.0);
+		float angle = seed * 6.2832 + age * 1.8;
+		float h = age * 6.0;
+		vec2 d = rel + h - vec2(cos(angle), sin(angle)) * (1.0 + age * 7.0);
+		float fade = smoothstep(0.0, 0.18, age) * (1.0 - smoothstep(0.5, 1.0, age));
+		float twinkle = fade * horn_star(d, 0.45 + 0.36 * seed);
+		light += mix(gold, pearl, seed) * (2.5 * twinkle);
+		air_depth(flight, surface, z + h, visible * twinkle);
+	}
+	return visible * light;
+}
+
+vec3 magic_motes(vec2 pos, float zs, float time, inout float flight) {
 	vec3 sum = vec3(0.0);
 	for (int i = 0; i < int(env2.x + 0.5); i++) {
 		vec4 M = motes[2*i];
@@ -685,9 +776,13 @@ vec3 magic_motes(vec2 pos, float zs, float time) {
 		if (max(abs(rel.x), abs(rel.y)) > reach) {
 			continue;
 		}
+		if (style == MOTE_UNICORN) {
+			sum += unicorn_sparks(rel, C.xy, time + C.z * 0.37, M.z, zs, flight);
+			continue;
+		}
 		if (style == MOTE_SLEEP) {
 			if (zs < M.z + 7.0) {
-				sum += sleep_veil(rel, pos + env2.zw, M.w, time) * (1.0 - smoothstep(M.z, M.z + 7.0, zs));
+				sum += sleep_veil(rel, pos + env2.zw, M.w, time, M.z, zs, flight) * (1.0 - smoothstep(M.z, M.z + 7.0, zs));
 			}
 			continue;
 		}
@@ -732,6 +827,7 @@ vec3 magic_motes(vec2 pos, float zs, float time) {
 				float core = 1.0 - smoothstep(0.05, thin ? 0.36 : 0.69, r2);
 				float halo = 0.14 * max(0.0, 1.0 - r2 / 5.0);
 				vec3 spark = mix(C.rgb, vec3(1.0), (gate || spell) ? 0.24 : 0.09);
+				air_depth(flight, zs, M.z + h, core * fade * tw);
 				sum += (spark * core + C.rgb * halo) * fade * tw * (gate ? 2.0 : thin ? 0.64 : 1.55);
 			}
 		}
@@ -812,20 +908,20 @@ vec3 forest_mist(vec3 col, vec3 P, float amount, float lum, float land) {
  *  fog's own (the sky's, the sun's), and the lamps' and torches' that reach
  *  the surface round there.
  */
-vec3 mist_light(vec3 M, ivec2 t) {
+vec3 mist_light(vec3 M, vec2 t) {
 	vec4 o[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
 	for (int k = 0; k < 5; k++) {    // (A few texels round: soft edges.)
 		float a = float(k) * 2.39996;    // A spiral of samples.
-		ivec2 q = clamp(t + ivec2(round(vec2(cos(a), sin(a)) * sqrt(float(k)) * 4.0)), ivec2(0), ivec2(tex_size.xy) - 1);
-		o[0] += texelFetch(u_occ0, q, 0) * 0.2;
+		vec2 q = (t + round(vec2(cos(a), sin(a)) * sqrt(float(k)) * 4.0)) / tex_size.xy;
+		o[0] += textureLod(u_occ0, q, 0.0) * 0.2;
 		if (shadow_count() > 2) {
-			o[1] += texelFetch(u_occ1, q, 0) * 0.2;
+			o[1] += textureLod(u_occ1, q, 0.0) * 0.2;
 		}
 		if (shadow_count() > 6) {
-			o[2] += texelFetch(u_occ2, q, 0) * 0.2;
+			o[2] += textureLod(u_occ2, q, 0.0) * 0.2;
 		}
 		if (shadow_count() > 10) {
-			o[3] += texelFetch(u_occ3, q, 0) * 0.2;
+			o[3] += textureLod(u_occ3, q, 0.0) * 0.2;
 		}
 	}
 	vec3 sum = haze.rgb * 1.15;
@@ -867,7 +963,7 @@ vec3 ground_mist(vec3 col, vec3 P, vec2 pos, float amount, float time, float lan
 	// (Churning: the wisps pushed about by a slower, bigger pattern.)
 	vec2  q     = (w - drift * 0.2) * 0.012;
 	vec2  warp  = vec2(fbm(q + vec2(1.7, 9.2) + time * 0.02), fbm(q + vec2(8.3, 2.8) - time * 0.017)) - 0.47;
-	vec3  tint  = mist_light(P + vec3(0.0, 0.0, land) + max(4.0 - P.z, 0.0), ivec2(floor(pos)));
+	vec3  tint  = mist_light(P + vec3(0.0, 0.0, land) + max(4.0 - P.z, 0.0), floor(pos) + 0.5);
 	for (int k = 0; k < SLABS; k++) {
 		float lo   = float(k) * STEP;
 		float part = clamp((lo + STEP - P.z) / STEP, 0.0, 1.0);    // (How much of it's above the surface.)
@@ -893,6 +989,94 @@ vec3 ground_mist(vec3 col, vec3 P, vec2 pos, float amount, float time, float lan
 	return col;
 }
 
+// Offset the mist's sampling point, never the scene beneath it. A stride
+// parts the low layer, with a pair of small rolls curling back in behind
+// the feet. The path contracts at rest, taking both rolls with it.
+vec3 stir_mist(vec2 p, float time) {
+	vec3 flow = vec3(0.0);
+	for (int i = 0; i < int(mist_info.x); ++i) {
+		vec4 path = mist_trails[i];
+		vec2 d = path.xy - path.zw;
+		float stride = max(length(d), 0.5);
+		vec2 along = d / stride;
+		vec2 across = vec2(-along.y, along.x);
+		vec2 r = p - path.xy;
+		float back = -dot(r, along);
+		float side = dot(r, across);
+		float reach = min(stride * 2.35, 40.0);
+		if (back < -6.0 || back > reach + 7.0 || abs(side) > 26.0) {
+			continue;
+		}
+		float t = clamp(back / reach, 0.0, 1.0);
+		float strength = smoothstep(0.5, 6.0, stride) * smoothstep(-6.0, 2.0, back)
+						 * (1.0 - smoothstep(0.48 * reach, reach + 7.0, back));
+		// Divert the low fog to either side. The two banks widen downstream
+		// and roll in opposite directions as the foot passes.
+		float phase = back * 0.32 - time * 2.8 + side * 0.18;
+		float roll = sin(phase);
+		float s = (side + (1.0 + 2.0 * t) * roll) / (6.0 + 4.0 * t);
+		float centre = exp(-1.5 * s * s);
+		float edge = abs(s) - 1.0;
+		float rim = exp(-5.0 * edge * edge);
+		flow.xy += strength * (along * (3.0 * centre - 4.5 * rim * roll)
+								- across * (10.0 * s * centre + 2.5 * rim * t * cos(phase)));
+		flow.z += strength * ((0.43 + 0.18 * roll) * rim - 0.85 * centre);
+	}
+	// Companions may be crossing exactly the same patch.
+	return vec3(flow.xy * inversesqrt(1.0 + 0.014 * dot(flow.xy, flow.xy)), clamp(flow.z, -0.88, 0.55));
+}
+
+vec3 cave_mist(vec3 col, vec3 P, vec2 pos, float above_floor, vec4 g, float time) {
+	// Intersect the view ray with the floor. Keep the distribution fixed
+	// in world space, including long stretches with no mist at all.
+	vec2 floor_xy = P.xy + env2.zw - above_floor;
+	float pocket = 0.53 * noise(floor_xy / 251.0 + vec2(2.3, 8.1))
+				 + 0.35 * noise(floor_xy / 86.0) + 0.12 * noise(floor_xy / 34.0);
+	float amount = smoothstep(0.43, 0.625, pocket);
+	if (amount <= 0.0) {
+		return col;
+	}
+
+	// Each band drifts at its own speed and height. Only the part between
+	// the visible surface and the eye can veil a boot, rock or stair.
+	vec3 wake = stir_mist(floor_xy + 2.0, time);
+	vec2 q = floor_xy * 0.024;
+	vec2 curl = vec2(noise(q + time * 0.042), noise(q.yx - time * 0.035 + 5.7)) - 0.5;
+	vec2 low = floor_xy + 2.0 + curl * 13.0 + wake.xy + vec2(-1.3, 0.55) * time;
+	vec2 mid = floor_xy + 6.0 + curl.yx * 19.0 + wake.xy * 0.72 + vec2(2.4, -0.63) * time;
+	vec2 high = floor_xy + 11.0 - curl * 16.0 + wake.xy * 0.28 + vec2(-3.1, -0.42) * time;
+	float pool = smoothstep(0.32, 0.66, fbm(low * vec2(0.033, 0.056)));
+	float wisp = smoothstep(0.38, 0.68, fbm(mid * vec2(0.019, 0.085)));
+	float veil = smoothstep(0.43, 0.72, fbm(high * vec2(0.022, 0.11)));
+	float depth = (0.04 + 0.45 * pool) * (1.0 - smoothstep(0.0, 4.0, above_floor));
+	depth += 0.34 * wisp * (1.0 - smoothstep(3.0, 9.0, above_floor));
+	depth += 0.22 * veil * (1.0 - smoothstep(7.0, 15.0, above_floor));
+	// Part even the densest patches, but only build up the banks where
+	// there is low fog to displace.
+	float fill = 1.0 - exp(-3.1 * depth * amount);
+	float low_fog = amount * (1.0 - smoothstep(0.0, 6.0, above_floor));
+	fill += wake.z * (wake.z < 0.0 ? fill : (1.0 - 0.6 * fill) * low_fog);
+
+	// Limit the combined layers, including where several wakes meet.
+	// Protect small silhouettes (keys, coins, etc.) even at floor height.
+	int material = material_of(g);
+	bool floor_ = (flags_of(g) & GROUND) != 0 || material == MAT_POLISHED || material == MAT_CAVE;
+	float limit = floor_ ? 0.45 : material == MAT_PERSON ? 0.14 : 0.035;
+	float alpha = limit * min(fill, 1.0);
+	// A dark fleck of stone should not punch a hole in the air above it.
+	// The caller already excludes unlit pixels and the void.
+	float lit = (flags_of(g) & GROUND) != 0 ? 1.0 : smoothstep(0.001, 0.012, max(col.r, max(col.g, col.b)));
+	if (lit * alpha < 0.001) {
+		return col;
+	}
+	// Cool fill in the dark and warm scattered light around actual lamps.
+	vec3 lamps = mist_light(P + max(4.0 - above_floor, 0.0), pos);
+	vec3 tint = vec3(0.09, 0.12, 0.16) + 0.32 * lamps / (1.0 + lamps);
+	// The lifted edges catch light even against a torchlit floor.
+	tint += vec3(0.22, 0.27, 0.32) * max(wake.z, 0.0) * low_fog;
+	return mix(col, tint + col * 0.45, lit * alpha);
+}
+
 /*
  *  Smoke rising from chimneys, fires and the roofs over hearths: a plume
  *  that rises fast, slows and bends over with the breeze, widening and
@@ -913,7 +1097,7 @@ vec2 plume_screen(float tau, vec2 W) {
 	return p.xy - p.z;
 }
 
-vec4 smoke(vec2 pos, float zs, float time) {
+vec4 smoke(vec2 pos, float zs, float time, inout float flight) {
 	vec2  W      = wind();
 	vec3  L      = key_dir();
 	vec2  Ls     = L.xy - L.z;    // Towards the sun, on the screen.
@@ -954,8 +1138,8 @@ vec4 smoke(vec2 pos, float zs, float time) {
 			}
 		}
 		float Z = S.z + plume_at(bt, W).z;    // The smoke's height there.
-		if (Z < zs - 2.0) {
-			continue;    // Behind what's there.
+		if (Z < zs - 10.0) {
+			continue;    // Even the near side of the plume is hidden.
 		}
 		vec2  tang   = normalize(plume_screen(bt + 0.05, W) - plume_screen(bt, W) + vec2(1e-4));
 		vec2  perp   = vec2(-tang.y, tang.x);
@@ -971,7 +1155,7 @@ vec4 smoke(vec2 pos, float zs, float time) {
 		vec2  q    = vec2(across / r * 1.1 + seed, e * 0.9);
 		q += 1.1 * vec2(noise(q * 0.6 + bt * 0.35), noise(q * 0.6 + 5.2 - bt * 0.3)) * smoothstep(0.0, 0.3, age);
 		// Rounded billows rolling up inside it, and finer churn.
-		float lump = smoothstep(0.6, 0.05, worley(vec2(across / r * 1.5, e * 1.3) + seed * 3.1 + bt * 0.15));
+		float lump = 1.0 - smoothstep(0.05, 0.6, worley(vec2(across / r * 1.5, e * 1.3) + seed * 3.1 + bt * 0.15));
 		float n    = 0.7 * fbm(q + vec2(0.0, bt * 0.2)) + 0.4 * lump;
 		// Billows: the edge of the plume bulges and pulls in.
 		float edge = r * (0.75 + 0.5 * n);
@@ -979,11 +1163,16 @@ vec4 smoke(vec2 pos, float zs, float time) {
 		float dens = prof * smoothstep(0.18 + 0.5 * age, 0.75, n + 0.25) * (3.2 / sqrt(r + 1.0)) * min(S.w, 1.0)
 					 * (1.0 + 2.4 * fuller);    // (Thick and grey enough to show over snow.)
 		dens *= smoothstep(0.0, 0.06, age) * (1.0 - smoothstep(0.6, 1.0, age));
-		dens *= smoothstep(zs - 2.0, zs + 1.0, Z);
+		// Project the curved near side, varying its radius with the
+		// same travelling billows used for density and sun shading.
+		float chord = sqrt(max(0.0, edge * edge - across * across));
+		float front = Z + min(9.0, chord * (.28 + .36 * lump));
+		dens *= smoothstep(zs - .5, zs + 1.0, front);
 		float a = 1.0 - exp(-dens * 1.8);
 		if (a <= 0.001) {
 			continue;
 		}
+		air_depth(flight, zs, front, a);
 		// Light: the sky all round, the sun less where the smoke's between
 		// it and this side of the plume.
 		float toward = dot(Ls, perp);
@@ -1001,16 +1190,17 @@ vec4 smoke(vec2 pos, float zs, float time) {
  *  Fireflies at night over grass, swamps and woods: little yellow-green
  *  lights wandering slowly, glowing up and dimming.
  */
-vec3 fireflies(vec2 pos, float time) {
+vec3 fireflies(vec2 pos, float land, float surface, float time, inout float flight) {
 	float night = 1.0 - daylight();
-	if (night < 0.3 || env.x > 0.5 || weather.x > 0.2 || sky_extra.w < 0.5) {
+	if (night < 0.3 || env.x > 0.5 || weather.x > 0.2 || sky_extra.w < 0.5 || surface > land + 21.0) {
 		return vec3(0.0);
 	}
 	ivec2 size = ivec2(tex_size.xy);
-	vec2  wp   = pos + env2.zw;    // In the world (at the ground).
+	bool raised = terrain_raised();
+	vec2  wp   = pos + env2.zw + (raised ? land : 0.0);
 	vec3  sum  = vec3(0.0);
 	const float CELL = 22.0;
-	vec2  c0   = floor((wp + 5.0) / CELL);    // (They float up to ~10 above it.)
+	vec2  c0   = floor((wp + 11.0) / CELL);
 	for (int dy = -1; dy <= 1; dy++) {
 		for (int dx = -1; dx <= 1; dx++) {
 			vec2  cell = c0 + vec2(dx, dy);
@@ -1020,14 +1210,25 @@ vec3 fireflies(vec2 pos, float time) {
 			}
 			vec2  f  = (cell + 0.2 + 0.6 * vec2(hash12(cell + 1.3), hash12(cell + 4.9))) * CELL
 					 + vec2(sin(time * 0.31 + seed * 40.0), cos(time * 0.27 + seed * 23.0)) * 6.0;
-			float z  = 3.0 + 6.0 * hash12(cell + 8.8) + 1.5 * sin(time * 0.8 + seed * 9.0);
-			ivec2 gt = clamp(ivec2(floor(f - env2.zw)), ivec2(0), size - 1);    // The ground under it.
+			float glow = smoothstep(0.2, 0.9, sin(time * (0.6 + 0.5 * seed) + seed * 50.0));
+			if (glow == 0.0) continue;
+			float h = 7.0 + 9.0 * hash12(cell + 8.8) + 2.0 * sin(time * 0.8 + seed * 9.0);
+			if (distance(wp + h, f) > 16.0) continue;
+			vec2 site = f - env2.zw;
+			float ground = terrain_under(site);
+			vec2 foot = site - (raised ? ground : 0.0);
+			float z = ground + h;
+			float d = length(pos - (foot - h));
+			if (z < surface || d > 11.0) continue;
+			ivec2 gt = clamp(ivec2(floor(foot)), ivec2(0), size - 1);
 			int   m  = material_of(texelFetch(u_gbuf, gt, 0));
 			if (m != MAT_GRASS && m != MAT_SWAMP && m != MAT_FOREST && m != MAT_ORGANIC) {
 				continue;
 			}
-			float glow = smoothstep(0.2, 0.9, sin(time * (0.6 + 0.5 * seed) + seed * 50.0));
-			float d    = length(pos - (f - env2.zw - z));
+			// Give the luminous core disparity. The wide halo stays on
+			// the receiving surface so it cannot pull up a patch of grass.
+			float body = (1.0 - smoothstep(.65, 1.85, d)) * smoothstep(.08, .50, glow * night);
+			if (body > 0.0) flight = max(flight, mix(surface, z, body));
 			sum += vec3(0.75, 1.0, 0.3) * glow * (1.6 * exp(-d * d * 2.5) + 0.45 * exp(-d * 0.5));
 		}
 	}
@@ -1039,16 +1240,17 @@ vec3 fireflies(vec2 pos, float time) {
  *  fluttering on a wandering path, wings beating, each with its little
  *  shadow below.  Returns colour and coverage.
  */
-vec4 butterflies(vec2 pos, float zs, float time) {
+vec4 butterflies(vec2 pos, float land, float surface, float time, inout float flight) {
 	float day = daylight();
-	if (day < 0.5 || env.x > 0.5 || weather.x > 0.0 || weather.y > 0.0 || sky_extra.w < 0.5) {
+	if (day < 0.5 || env.x > 0.5 || weather.x > 0.0 || weather.y > 0.0 || sky_extra.w < 0.5 || surface > land + 18.0) {
 		return vec4(0.0);
 	}
 	ivec2 size = ivec2(tex_size.xy);
 	vec2  cell_ = floor(pos);
-	vec2  wp    = pos + env2.zw;
+	bool raised = terrain_raised();
+	vec2  wp    = pos + env2.zw + (raised ? land : 0.0);
 	const float CELL = 48.0;
-	vec2  c0    = floor((wp + 4.0) / CELL);
+	vec2  c0    = floor((wp + 9.0) / CELL);
 	vec3  L     = normalize(sun_dir.xyz);
 	for (int dy = -1; dy <= 1; dy++) {
 		for (int dx = -1; dx <= 1; dx++) {
@@ -1060,22 +1262,30 @@ vec4 butterflies(vec2 pos, float zs, float time) {
 			float t  = time * (0.8 + 0.3 * seed);
 			vec2  f  = (cell + 0.5) * CELL + vec2(sin(t * 0.7 + seed * 30.0) * 14.0 + sin(t * 2.3) * 3.0,
 												  cos(t * 0.6 + seed * 17.0) * 12.0 + cos(t * 2.9) * 3.0);
-			float z  = 5.0 + 2.0 * sin(t * 1.7 + seed * 5.0) + abs(sin(t * 6.0)) * 1.5;
-			ivec2 gt = clamp(ivec2(floor(f - env2.zw)), ivec2(0), size - 1);
+			float h = 9.0 + 3.0 * sin(t * 1.7 + seed * 5.0) + abs(sin(t * 6.0)) * 2.0;
+			vec2 site = f - env2.zw;
+			vec2 delta = wp - f + h;
+			vec2 shadow = f - L.xy * (h / max(L.z, 0.3));
+			if (dot(delta, delta) > 64.0 && distance(wp, shadow) > 2.0) continue;
+			float ground = terrain_under(site);
+			vec2 foot = site - (raised ? ground : 0.0);
+			ivec2 gt = clamp(ivec2(floor(foot)), ivec2(0), size - 1);
 			if (material_of(texelFetch(u_gbuf, gt, 0)) != MAT_GRASS) {
 				continue;
 			}
-			vec2 sp   = floor(f - env2.zw - z);
+			vec2 sp   = floor(foot - h);
 			bool open = fract(time * 7.0 + seed * 3.0) < 0.5;
-			if (z >= zs - 0.5 && (cell_ == sp || (open && (cell_ == sp + vec2(-1.0, 0.0) || cell_ == sp + vec2(1.0, 0.0))))) {
+			float z = ground + h + (cell_ == sp ? 0.0 : 1.0);
+			if (z >= surface && (cell_ == sp || (open && (cell_ == sp + vec2(-1.0, 0.0) || cell_ == sp + vec2(1.0, 0.0))))) {
+				flight = max(flight, z);
 				float k      = hash12(cell + 2.2);
 				vec3  colour = k < 0.35 ? vec3(0.95, 0.93, 0.85) : k < 0.65 ? vec3(0.98, 0.8, 0.2) : k < 0.85 ? vec3(0.95, 0.45, 0.1) : vec3(0.45, 0.6, 0.95);
 				vec3  light  = sky.rgb * 0.8 + bounce.rgb * 0.5 + key_light_up() * 0.8;
 				return vec4(to_linear(colour) * light, 1.0);
 			}
 			// Its shadow on the ground.
-			vec2 sh = floor(f - L.xy * (z / max(L.z, 0.3)) - env2.zw);
-			if (cell_ == sh && zs < 2.0) {
+			vec2 sh = floor(shadow - env2.zw - (raised ? land : 0.0));
+			if (cell_ == sh && surface - land < 2.0) {
 				return vec4(0.0, 0.0, 0.0, 0.3);
 			}
 		}
@@ -1197,25 +1407,44 @@ float bird_shadow(vec3 P, float time) {
  *  Will-o'-the-wisps: a pale glowing orb with a soft halo, dimmer behind
  *  the leaves.
  */
-vec3 wisp_glow(vec2 pos, float zs, bool foliage, float time) {
-	vec3 sum = vec3(0.0);
+void wisp_glow(inout vec3 col, vec2 pos, float zs, bool foliage, float time, inout float flight) {
 	for (int i = 0; i < int(counts.y + 0.5); i++) {
-		vec4  w = wisps[i];
-		float d = length(pos - (w.xy - w.z));
-		if (d > 30.0) {
+		vec4 w = wisps[i];
+		vec2 off = pos - (w.xy - w.z);
+		float d2 = dot(off, off);
+		if (d2 > 900.0) {
 			continue;
 		}
-		float behind = zs > w.z + 1.0 ? (foliage ? 0.5 : 0.2) : 1.0;
-		float pulse  = 0.85 + 0.15 * sin(time * 3.0 + float(i));
-		// A bright heart, a soft glowing body that wavers, and a wide faint
-		// halo.
-		vec2  off    = pos - (w.xy - w.z);
-		float waver  = 1.0 + 0.25 * sin(atan(off.y, off.x) * 3.0 + time * 2.0);
-		sum += w.w * behind * pulse
-			   * (vec3(0.85, 1.0, 0.95) * 2.4 * exp(-d * d * 0.6) + vec3(0.45, 1.0, 0.8) * 0.9 * exp(-d * d / (5.0 * waver))
-				  + vec3(0.3, 0.9, 0.75) * 0.25 * exp(-d * 0.18));
+		bool actor = w.w < 0.0;
+		float radius = actor ? -w.w : 2.7;
+		float alpha = actor ? 1.0 : w.w;
+		vec2 q = off / radius;
+		float rr = dot(q, q);
+		float shell = sqrt(max(0.0, 1.0 - rr));
+		// Match the slant of the painted core in CreatureDepth. The thin
+		// glow follows the centre while the glint sits on the near shell.
+		float front = w.z + radius * shell;
+		if (actor && rr < 1.0) {
+			front += 0.2 * radius * shell - 0.32 * (off.x + off.y);
+		}
+		float visible = 1.0 - smoothstep(front + 0.5, front + 2.0, zs);
+		float haze = mix(foliage ? 0.18 : 0.0, 1.0, visible);
+		float pulse = 0.9 + 0.1 * sin(time * 3.2 + w.z * 0.21);
+		vec3 hue = actor ? vec3(0.17, 0.43, 1.0) : vec3(0.25, 0.96, 0.72);
+		col += hue * haze * alpha * pulse * (0.32 * exp(-rr / 2.4) + 0.085 * exp(-d2 * 0.008));
+		if (rr < 2.25) {
+			float body = alpha * visible * (1.0 - smoothstep(0.7, 2.25, rr));
+			air_depth(flight, zs, front, body);
+			vec2 glint = q + vec2(0.26);
+			vec3 heart = mix(hue, vec3(0.84, 0.97, 1.0), 0.66);
+			vec3 skin = hue * (0.26 + 0.86 * shell) + heart * 1.6 * exp(-dot(glint, glint) * 9.0);
+			if (actor) {
+				col = mix(col, skin * pulse, 0.64 * body);
+			} else {
+				col += body * pulse * (skin + heart * 1.35 * exp(-rr * 3.8));
+			}
+		}
 	}
-	return sum;
 }
 
 /*
@@ -1410,7 +1639,7 @@ vec4 dust(vec2 pos, float zs, float time) {
  *  more and further for a heavy blow, thrown mostly away from the one who
  *  struck it.  (Blood, chips and dust are in impact_spray().)
  */
-vec3 sparks(vec2 pos, float zs, float time) {
+vec3 sparks(vec2 pos, float zs, float time, inout float flight) {
 	vec3 sum = vec3(0.0);
 	for (int i = 0; i < impact_count(); i++) {
 		vec4 M = impacts[i];
@@ -1481,9 +1710,13 @@ vec3 sparks(vec2 pos, float zs, float time) {
 			float radius = 2.0 + 11.0 * (1.0 - (1.0 - f) * (1.0 - f));
 			float arc = smoothstep(0.19, 0.64, noise(rel * 0.21 + M.xy + env2.zw));
 			float ring = 1.0 - smoothstep(0.04, 0.89, abs(d0 - radius));
-			sum += flash * ring * arc * (1.0 - f) * 0.62;
+			float wave = ring * arc * (1.0 - f);
+			air_depth(flight, zs, M.z + 3.0 - 0.21 * (rel.x + rel.y), wave);
+			sum += flash * wave * 0.62;
 		}
-		sum += flash * exp(-d0 * d0 * 0.35) * (1.0 - smoothstep(0.0, flash_life * big, age)) * big;
+		float hot_core = exp(-d0 * d0 * 0.35) * (1.0 - smoothstep(0.0, flash_life * big, age));
+		air_depth(flight, zs, M.z + big * 2.5 * hot_core, hot_core);
+		sum += flash * hot_core * big;
 		if (heavy) {
 			n += n / 2;
 		}
@@ -1519,7 +1752,9 @@ vec3 sparks(vec2 pos, float zs, float time) {
 			if (kind == IMPACT_FIRE || kind == IMPACT_MAGIC) {
 				hot *= 0.7 + 0.3 * sin(time * 30.0 + seed * 40.0);    // (Flickering.)
 			}
-			sum += hot * (1.0 - smoothstep(0.3, 0.8, d)) * (1.0 - k) * 2.5;
+			float glow = (1.0 - smoothstep(0.3, 0.8, d)) * (1.0 - k);
+			air_depth(flight, zs, mix(p0.z, p1.z, t), glow);
+			sum += hot * glow * 2.5;
 		}
 	}
 	return sum;
@@ -1531,7 +1766,7 @@ vec3 sparks(vec2 pos, float zs, float time) {
  *  off bone or stone; and a body hitting the ground, dust thrown out low
  *  round it.  Lit by the light about.  Returns colour and coverage.
  */
-vec4 impact_spray(vec2 pos, float zs, float time) {
+vec4 impact_spray(vec2 pos, float zs, float time, inout float flight) {
 	vec3  colour = vec3(0.0);
 	float alpha  = 0.0;
 	vec3  light  = min(sky.rgb + bounce.rgb + 0.75 * key_light(), vec3(1.3));    // (Not bleached at noon.)
@@ -1625,6 +1860,7 @@ vec4 impact_spray(vec2 pos, float zs, float time) {
 			float d  = length(pos - (a + ab * t));
 			float r  = 0.7 + 0.45 * hash11(seed * 6.1) + (heavy ? 0.2 : 0.0);
 			float cov = (1.0 - smoothstep(r * 0.5, r, d)) * (1.0 - smoothstep(0.7, 1.0, age / life)) * 0.95;
+			air_depth(flight, zs, mix(p0.z, p1.z, t), cov);
 			vec3  c   = blood ? mix(vec3(0.34, 0.015, 0.02), vec3(0.16, 0.0, 0.01), hash11(seed * 8.3)) * light
 								: mix(vec3(0.6, 0.57, 0.5), vec3(0.32, 0.3, 0.27), hash11(seed * 8.3)) * light;
 			colour = colour * (1.0 - cov) + c * cov;
@@ -1799,7 +2035,7 @@ vec4 cave_drips(vec2 pos, float zs, float time, vec3 col) {
  *  Dust motes hanging in lamplight: specks drifting slowly, lit by the
  *  nearest lamps and candles, unseen outside their light.
  */
-vec3 lamp_motes(vec2 pos, float zs, float time) {
+vec3 lamp_motes(vec2 pos, float zs, float time, inout float flight) {
 	// Only near lights.
 	bool near = false;
 	for (int i = 0; i < min(light_count(), 6) && !near; i++) {
@@ -1838,7 +2074,9 @@ vec3 lamp_motes(vec2 pos, float zs, float time) {
 				}
 			}
 			float tw = 0.6 + 0.4 * sin(time * (1.0 + seed * 5.0) + seed * 50.0);
-			sum += light * (1.0 - smoothstep(0.2, 1.0, d)) * tw * 0.12;
+			float core = (1.0 - smoothstep(0.2, 1.0, d)) * tw;
+			air_depth(flight, zs, m.z, core * min(1.0, max(light.r, max(light.g, light.b))));
+			sum += light * core * 0.12;
 		}
 	}
 	return sum;
@@ -1896,14 +2134,14 @@ vec3 dust_light(vec3 M, bool indoors, float woods, float day, vec3 L) {
  *  sharp; each shimmering as it turns, now and then catching the light.
  *  They show only in the light (dust_light): unseen in the shade.
  */
-vec3 sun_motes(vec2 pos, float zs, float time) {
+vec3 sun_motes(vec2 pos, float zs, float time, float canopy, inout float flight) {
 	float day = daylight();
 	if (day < 0.3 || env.x > 0.5 || weather.x > 0.0 || weather.y > 0.0) {
 		return vec3(0.0);
 	}
 	// (Under a thick canopy the game counts the Avatar inside, and finds
 	// "doorways" between the trunks: a wood, though, not a room.)
-	float woods   = extra.w < 0.01 ? 0.0 : extra.w * smoothstep(0.25, 0.6, cover(pos, MAT_FOREST, 12.0));
+	float woods   = extra.w * smoothstep(0.25, 0.6, canopy);
 	bool  indoors = fx_indoor() && roofs.z > 0.5 && (extra.z > 0.5 || window_info.x > 0.0) && woods < 0.05;
 	if (indoors) {
 		woods = 0.0;
@@ -1961,7 +2199,9 @@ vec3 sun_motes(vec2 pos, float zs, float time) {
 				// Shimmering as it turns, now and then a glint.
 				float turn  = 0.55 + 0.45 * sin(time * (0.9 + 1.7 * r2) + seed * 40.0);
 				float glint = pow(max(sin(time * (0.35 + 0.3 * r1) + r3 * 30.0), 0.0), 24.0) * 2.0;
-				sum += light * glow * (turn + glint) * mix(0.8, 0.4, near) * (indoors ? 0.3 : 1.0);
+				float shine = (turn + glint) * mix(0.8, 0.4, near) * (indoors ? 0.3 : 1.0);
+				air_depth(flight, zs, m.z, (1.0 - smoothstep(0.05, 1.0, d2)) * shine * max(light.r, max(light.g, light.b)));
+				sum += light * glow * shine;
 			}
 		}
 	}
@@ -2208,13 +2448,70 @@ vec4 breath_puffs(vec2 pos, float zs, float time) {
 	return vec4(alpha > 0.0 ? colour / alpha : vec3(0.0), alpha);
 }
 
+// Red dragon breath. Work in a moving strip along the missile's line of
+// fire. The core streams fast, with slower billows peeling off at the rim.
+void flame_jet(vec2 rel, float zs, vec4 mouth, vec4 jet, vec3 timing, float seed,
+			   inout vec3 colour, inout float alpha, inout vec3 add, inout float flight) {
+	// One square per game pixel, locked to the jaw as the camera scrolls.
+	rel = floor(rel) + 0.5;
+	float len = length(jet.xy);
+	vec2 dir = len < 0.1 ? vec2(0.0, 1.0) : jet.xy / len;
+	float u = dot(rel, dir);
+	float v = dot(rel, vec2(-dir.y, dir.x));
+	float front = timing.x * len;
+	float tail = timing.y * len;
+	if (u < tail - 36.0 || u > front + 36.0 || abs(v) > 36.0) {
+		return;
+	}
+	float t = timing.z;
+	float k = clamp(u / max(len, 1.0), 0.0, 1.0);
+	float width = 2.2 + min(11.0, len * 0.18 + 3.0) * k;
+	float z = mix(mouth.z, jet.z, k);
+	float fade = jet.w * smoothstep(-3.0, 1.0, z + width - zs);
+	if (fade <= 0.0 || abs(v) > width * 2.6 + 4.0) {
+		return;
+	}
+	// Hot gases lift towards the upper left in the game's projection.
+	float rise = k * k * (1.5 + 5.0 * timing.y);
+	vec2 p = rel + rise;
+	u = dot(p, dir);
+	v = dot(p, vec2(-dir.y, dir.x));
+	float flow = u - t * (105.0 + 0.45 * len);
+	vec2 q = vec2(flow * 0.075, v * 0.16) + seed * 31.0;
+	float roll = noise(q * 0.68 + vec2(t * 2.0, t * 1.7)) - 0.5;
+	float billow = fbm(q + vec2(roll, 1.8 * roll)) - 0.47;
+	float streak = noise(vec2(flow * 0.12, v * 0.58 + 2.0 * roll) + seed * 57.0) - 0.5;
+	float across = (v + width * roll * 0.78) / width;
+	float end = max(max(u - front, tail - u), 0.0) / width;
+	float r = length(vec2(across, end));
+	float heat = 1.05 - r + (0.8 + k) * billow + 0.45 * streak - 0.25 * k;
+	// The plume spreads into ragged tongues as the last fuel burns off.
+	heat -= timing.y * (0.3 + 0.45 * streak);
+	// Cut a crisp silhouette and use a short sprite-style colour ramp.
+	float flame = step(0.0, heat) * fade;
+	const vec3 ramp[6] = vec3[6](
+		vec3(0.68, 0.024, 0.002), vec3(1.28, 0.10, 0.005), vec3(1.71, 0.29, 0.009),
+		vec3(2.05, 0.61, 0.022), vec3(2.40, 1.23, 0.14), vec3(3.10, 2.45, 0.88));
+	vec3 fire = ramp[int(clamp(heat * 5.85, 0.0, 5.0))];
+	colour = mix(colour, fire, flame);
+	alpha += (1.0 - alpha) * flame;
+	air_depth(flight, zs, z + rise + width * max(0.0, 1.0 - r * r), flame);
+	// A soft halo and individual incandescent flecks carried past the edge.
+	add += vec3(0.24, 0.047, 0.003) * fade * exp(-1.35 * r * r);
+	vec2 cell = vec2((u - t * 87.0) * 0.145, v * 0.20) + seed * 53.0;
+	float h = hash12(floor(cell));
+	vec2 spark = fract(cell) - vec2(0.5, 0.25 + 0.5 * hash12(floor(cell) + 17.0));
+	float ember = step(dot(spark * spark, vec2(16.0, 64.0)), 1.0) * step(0.84, h);
+	add += vec3(2.5, 0.83, 0.04) * ember * fade * (1.0 - smoothstep(1.0, 2.0, r));
+}
+
 /*
  *  A dragon's mouth smoulders: a deep ember glow in it, breathing; thin
  *  dark smoke curls up from its nostrils; and when it's roused (an attack,
  *  breathing fire) tongues of flame lick out of it.  Returns colour and
  *  coverage (the smoke and the flames); 'add' is the ember light, added.
  */
-vec4 dragon_fire(vec2 pos, float zs, float time, out vec3 add) {
+vec4 dragon_fire(vec2 pos, float zs, float time, out vec3 add, inout float flight) {
 	add       = vec3(0.0);
 	int count = dragon_count();
 	if (count == 0) {
@@ -2228,6 +2525,10 @@ vec4 dragon_fire(vec2 pos, float zs, float time, out vec3 add) {
 		vec4 B     = dragons[2 * i + 1];
 		vec2 mouth = A.xy - A.z;    // On the screen.
 		vec2 rel   = pos - mouth;
+		vec4 jet   = dragon_jets[2 * i];
+		if (jet.w > 0.0) {
+			flame_jet(rel, zs, A, jet, dragon_jets[2 * i + 1].xyz, fract(B.z), colour, alpha, add, flight);
+		}
 		if (abs(rel.x) > 40.0 || abs(rel.y) > 40.0) {
 			continue;
 		}
@@ -2241,10 +2542,11 @@ vec4 dragon_fire(vec2 pos, float zs, float time, out vec3 add) {
 		float fl     = 0.85 + 0.15 * sin(time * 11.0 + seed * 40.0) + 0.1 * sin(time * 27.0 + seed * 9.0);
 		vec2  em     = rel - snout * 1.0;
 		float ember  = exp(-dot(em, em) / 5.0) * (asleep ? 0.45 : 0.75 + 0.3 * breath) * fl;
+		air_depth(flight, zs, A.z + 1.0, ember);
 		add += vec3(1.0, 0.35, 0.08) * ember * (0.35 + 0.7 * flare);
 		// Flames licking out of it when it's roused: tongues along the
 		// snout's way, curling up, bright gold at the root, red at the tips.
-		if (flare > 0.0) {
+		if (flare > 0.0 && jet.w == 0.0) {
 			vec2  along = normalize(snout + vec2(1e-4, 0.0));
 			vec2  perp  = vec2(-along.y, along.x);
 			vec2  up    = vec2(-0.7071, -0.7071);    // Up the screen (and so up in the world).
@@ -2266,6 +2568,7 @@ vec4 dragon_fire(vec2 pos, float zs, float time, out vec3 add) {
 				tongue *= smoothstep(-2.0, 0.5, u);
 				vec3  fc     = mix(vec3(1.0, 0.2, 0.02), vec3(1.0, 0.75, 0.3), smoothstep(0.4, 1.0, n) * (1.0 - k));
 				float a      = clamp(tongue * flare * 1.3, 0.0, 1.0);
+				air_depth(flight, zs, A.z + 0.5 * out_ + sqrt(max(0.0, width * width - v * v)), a);
 				colour       = colour * (1.0 - a) + fc * 1.5 * a;
 				alpha        = 1.0 - (1.0 - alpha) * (1.0 - a);
 			}
@@ -2291,6 +2594,7 @@ vec4 dragon_fire(vec2 pos, float zs, float time, out vec3 add) {
 				float dens = exp(-dot(p, p) / (r * r) * 1.5) * (0.6 + 0.7 * n);
 				dens *= smoothstep(0.0, 0.1, t) * (1.0 - smoothstep(0.35, 1.0, t)) * (asleep ? 0.6 : 0.85) * (1.0 + 1.2 * flare);
 				float a   = clamp(dens, 0.0, 0.6);
+				air_depth(flight, zs, Z + .55 * sqrt(max(0.0, r * r - dot(p, p))), a);
 				// (Dark: sooty, lit a little by the sky; the ember light
 				// warms it near the mouth.)
 				vec3  sc  = (sky.rgb + bounce.rgb) * 0.12 + vec3(0.004);
@@ -2595,6 +2899,9 @@ void main() {
 		col = mix(col, grains * 0.77, veil);
 		col = mix(col, grains, min(0.68, 0.60 * swirl.x)) * (1.0 - swirl.y);
 	}
+	// The HDR intermediate has an unused alpha channel. Values above
+	// one carry the height of visible airborne pixels into the depth export.
+	float flight = 1.0;
 	float time = tex_size.z;
 	if ((flags_of(g) & UNLIT) == 0) {
 		float z         = g.r * 255.0;
@@ -2617,7 +2924,7 @@ void main() {
 		}
 		if (fx_wildlife()) {
 			col *= 1.0 - bird_shadow(P, time) * texelFetch(u_occ0, t, 0).r;
-			vec4 fly = butterflies(pos, zl, time);
+			vec4 fly = butterflies(pos, z - zl, z, time, flight);
 			col      = mix(col, fly.rgb, fly.a);
 		}
 		if (fx_wind()) {
@@ -2658,7 +2965,7 @@ void main() {
 			// A curtain of fine spray makes the approaching shower visible
 			// even where individual drops disappear against the scenery.
 			col = mix(col, air_light * vec3(0.64, 0.75, 0.87), 0.21 * amount * open_air);
-			float streak = amount > 0.0 ? rain_streaks(world, time, amount) : 0.0;
+			float streak = amount > 0.0 ? rain_streaks(world, time, amount, z, 0.55 * open_air, flight) : 0.0;
 			if (streak > 0.0) {
 				vec3 tint = air_light * vec3(0.9, 0.98, 1.05) + rain_light(pos, z);
 				col = mix(col, tint, streak * 0.55 * open_air);
@@ -2672,13 +2979,17 @@ void main() {
 			float calm = 1.0 - smoothstep(0.25, 0.65, winter.x);
 			if (calm > 0.0) {
 				vec2 drifted = pos + env2.zw - GALE_DIR * winter.y * 12.0;
-				col          = mix(col, air_light * 1.1, snowflakes(drifted, time, weather.y) * 0.85 * open_air * calm);
+				float alpha = 0.85 * open_air * calm;
+				float flakes = snowflakes(drifted, time, weather.y, z, alpha, flight);
+				col = mix(col, air_light * 1.1, flakes * alpha);
 			}
 			if (blizzard > 0.02) {
 				float veil = snow_veil(pos + env2.zw, time);
 				col        = mix(col, air_light * 1.05, blizzard * (0.12 + 0.28 * veil) * open_air);
 				float b    = smoothstep(0.1, 0.45, winter.x);
-				col        = mix(col, air_light * 1.2, driven_snow(pos + env2.zw, time, weather.y, winter.x) * 0.8 * open_air * b);
+				float alpha = 0.8 * open_air * b;
+				float flakes = driven_snow(pos + env2.zw, time, weather.y, winter.x, z, alpha, flight);
+				col = mix(col, air_light * 1.2, flakes * alpha);
 			}
 		}
 		// The gale over the snow: mist streaming in low from upwind, snow
@@ -2689,7 +3000,8 @@ void main() {
 			vec3  Pl    = vec3(P.xy, zl);    // (Heights over the land: terrain.h.)
 			float mist  = snow_mist(Pl, wp, time);
 			float low   = zl < 10.0 ? spindrift(Pl, wp, time) : 0.0;
-			float twirl = snow_twirls(Pl, wp, time);
+			float twirl = snow_twirls(Pl, wp, time, z - zl, blow, flight);
+			air_depth(flight, z, z - zl + 2.0, low * 0.45 * blow);
 			col         = mix(col, air_light * 1.08, mist * 0.45 * blow);
 			col         = mix(col, air_light * 1.35, clamp(low * 0.45 + twirl, 0.0, 0.85) * blow);
 			if (view == VIEW_GALE) {
@@ -2731,7 +3043,9 @@ void main() {
 		}
 		// Mist hangs among dense trees, drifting, thicker when the sun's low.
 		// (Only deep in a forest, not round the trees in a town.)
-		float trees = env.x > 0.5 || extra.w < 0.01 || !fx_mist() ? 0.0 : smoothstep(0.3, 0.65, cover(pos, MAT_FOREST, 12.0)) * extra.w;
+		// Mist and sunlit dust sample the same three rings of foliage.
+		float canopy = env.x > 0.5 || extra.w < 0.01 || !fx_mist() ? 0.0 : cover(pos, MAT_FOREST, 12.0);
+		float trees  = smoothstep(0.3, 0.65, canopy) * extra.w;
 		if (trees > 0.0) {
 			float wisp = fbm((P.xy + env2.zw) * 0.014 + vec2(time * 0.02, -time * 0.012));
 			float low  = 1.0 - smoothstep(0.3, 0.8, day_info.z);
@@ -2744,42 +3058,30 @@ void main() {
 		// (Indoors the rain outside doesn't thicken the air.)
 		col += light_haze(pos, zc, time) * mix(1.0, min(env.y, 0.25) / max(env.y, 1e-3), shelter);
 		if (fx_smoke()) {
-			col += embers(pos, zc, time);
+			col += embers(pos, zc, time, flight);
 		}
 		{
 			vec3 dragon_add;
-			vec4 dfire = dragon_fire(pos, z, time, dragon_add);
+			vec4 dfire = dragon_fire(pos, z, time, dragon_add, flight);
 			col        = mix(col, dfire.rgb, dfire.a) + dragon_add;
 		}
-		col += magic_motes(pos, z, time);
-		vec4 leaf = falling_leaves(pos, z, material_of(g) == MAT_FOREST, time);
+		col += magic_motes(pos, z, time, flight);
+		vec4 leaf = falling_leaves(pos, z, material_of(g) == MAT_FOREST, time, flight);
 		col       = mix(col, leaf.rgb, leaf.a);
-		vec4 puff = smoke(pos, z, time);
+		vec4 puff = smoke(pos, z, time, flight);
 		col       = mix(col, puff.rgb, puff.a);
 		vec4 breath = breath_puffs(pos, z, time);
 		col         = mix(col, breath.rgb, breath.a);
 		if (fx_wildlife()) {
-			col += fireflies(pos, time);
+			col += fireflies(pos, z - zl, z, time, flight);
 		}
 		if (extra.y > 0.5) {
 			vec4 dr = eave_drips(pos, z, time, air_light * 1.5 + key_light() * 0.3 + vec3(0.03));
 			col     = mix(col, dr.rgb, dr.a);
 		}
 		if (env.x > 0.5) {
-			// Low mist in caves, lying on the floor and drifting; it shows
-			// where the light falls on it.
-			// (Lit by what lights the floor there, and the cave's glow.)
-			vec2  mq   = (P.xy + env2.zw) * 0.012 + vec2(time * 0.025, -time * 0.016);
-			float mist = smoothstep(0.62, 0.88, fbm(mq) + 0.3 * noise(mq * 3.0 - time * 0.06)) * exp(-P.z / 10.0);
-			// (Pale and a little blue: lit by the light on the floor, less
-			// coloured by it.)
-			vec3  ml   = texture(u_src, v_uv).rgb;
-			ml         = mix(ml, vec3(dot(ml, vec3(0.2126, 0.7152, 0.0722))) * vec3(0.9, 0.97, 1.1), 0.5);
-			// (Only over the cave's floor and what stands on it: not the
-			// black rock.)
-			bool floor_ = (flags_of(g) & GROUND) != 0 ? material_of(g) != MAT_VOID : z < 20.0;
-			if (floor_ && max(ml.r, max(ml.g, ml.b)) > 0.004 && fx_mist()) {
-				col = mix(col, ml * 1.7 + vec3(0.008, 0.009, 0.012), mist * 0.6);
+			if (fx_mist() && zl < 15.0 && material != MAT_VOID) {
+				col = cave_mist(col, P, pos, zl, g, time);
 			}
 			if (fx_wet()) {
 				vec4 cd = cave_drips(pos, z, time, col);
@@ -2787,20 +3089,20 @@ void main() {
 			}
 		}
 		if (fx_indoor()) {
-			col += lamp_motes(pos, z, time);
+			col += lamp_motes(pos, z, time, flight);
 		}
 		if (fx_mist()) {
-			col += sun_motes(pos, z, time);
+			col += sun_motes(pos, z, time, canopy, flight);
 		}
 		if (fx_smoke()) {
-			vec4 spray = impact_spray(pos, z, time);
+			vec4 spray = impact_spray(pos, z, time, flight);
 			col        = mix(col, spray.rgb, spray.a);
-			col += sparks(pos, z, time);
+			col += sparks(pos, z, time, flight);
 		}
-		col += wisp_glow(pos, z, material_of(g) == MAT_FOREST, time);
+		wisp_glow(col, pos, z, material_of(g) == MAT_FOREST, time, flight);
 		// Fountains' jets and spray.
 		for (int i = 0; i < int(sky_extra.z + 0.5); i++) {
-			vec4 spray = fountain_spray(pos, z, time, fountains[i]);
+			vec4 spray = fountain_spray(pos, z, time, fountains[i], flight);
 			col        = mix(col, spray.rgb, spray.a);
 		}
 		if (view == VIEW_SHELTER) {
@@ -2809,12 +3111,16 @@ void main() {
 	}
 	// Effects over everything: mostly solid where bright (fire), more
 	// see-through where dark (smoke), and adding light of their own.
-	vec4 fx = effect_at(pos, 0);
+	float effect_height;
+	vec4 fx = effect_at(pos, 0, effect_height);
 	if (fx.a > 0.0) {
 		float bright  = max(fx.r, max(fx.g, fx.b));
 		float opacity = fx.a * mix(0.5, 0.85, clamp(bright * 1.5, 0.0, 1.0));
+		air_depth(flight, g.r * 255.0, effect_height, opacity);
 		// (Bright parts add light, like flames and magic.)
 		col           = mix(col, fx.rgb, opacity) + fx.rgb * fx.a * 0.9 * smoothstep(0.3, 0.8, bright);
+	} else if (effect_height > 0.0) {
+		flight = max(flight, effect_height);
 	}
-	o_color = vec4(col, 1.0);
+	o_color = vec4(col, flight);
 }

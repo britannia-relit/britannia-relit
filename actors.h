@@ -161,6 +161,8 @@ protected:
 	int                          restored_schedule;    // Just restored schedule type.
 	bool                         dormant;              // I.e., off-screen.
 	bool                         hit;                  // Just hit in combat.
+	bool                         deflected = false;
+	unsigned int                 flash_serial = 0;     // Older timers cannot clear a newer flash.
 	bool                         combat_protected;     // 'Halo' on paperdoll screen.
 	bool                         user_set_attack;      // True if player set attack_mode.
 	short                        alignment;            // 'Feelings' towards Ava. See below.
@@ -211,6 +213,9 @@ protected:
 	// go with the ground it covers, a stride every stride_len pixels, at
 	// the pace they'd go up or down.
 	int   walk_side   = 0;
+	// Avatar's smooth walk cycle, in hundredths of a pixel. Negative
+	// outside a slow or medium walk, including knockback and running.
+	int   walk_phase  = -1;
 	float stride_at   = 0;    // Ground covered (pixels).
 	int   stride_from = 0;    // Where it was drawn (world x pixels).
 	// A companion following the Avatar step by step: where it was drawn
@@ -239,6 +244,7 @@ protected:
 	bool is_really_blocked(Tile_coord& t, bool force);
 	// Empty one hand
 	bool empty_hand(Game_object* obj, Game_object_shared* keep);
+	int apply_weapon_damage(Game_object* attacker, int str, int wpoints, int type, int bias, int* exp, int weapon);
 
 public:
 	using Schedule_list = std::vector<Schedule_change>;
@@ -879,10 +885,13 @@ public:
 	// Gets whether the actor is immune or vulnerable to a given
 	// form of damage:
 	int  is_immune(int type) const;
+	bool immune_to_status(int flag) const;
 	bool is_goblin() const;
 	bool can_see_invisible() const;
 	bool can_speak() const;
 	bool is_sentient() const;
+	bool is_tactical_monster() const;
+	bool is_tactical_skeleton() const;
 	void refigure_gear();
 
 	bool check_gear_powers(int flags) const {

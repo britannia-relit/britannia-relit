@@ -123,6 +123,9 @@ Makefile.in
 autoconfig.h.in
 autoconfig.h
 autom4te*.cache
+__pycache__/
+/tools/test-relit-footsteps
+/tools/test-cave-reverb
 autoscan.log
 autoscan-*.log
 depcomp

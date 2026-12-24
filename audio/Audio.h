@@ -42,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <vector>
+#include <set>
 
 namespace Pentagram {
 	class AudioSample;
@@ -78,7 +79,7 @@ public:
 	SFX_cache_manager& operator=(SFX_cache_manager&&)      = default;
 	// For SFX played through 'play_wave_sfx'. Searched cache for
 	// the sfx first, then loads from the sfx file if needed.
-	Pentagram::AudioSample* request(Flex* sfx_file, int id);
+	Pentagram::AudioSample* request(Flex* sfx_file, int id, int base = 0);
 	// Empties the cache.
 	void flush(Pentagram::AudioMixer* mixer = nullptr);
 	// Remove unused sounds from the cache.
@@ -102,6 +103,16 @@ private:
 	sint32                                 speech_id = -1;
 	bool                                   audio_enabled;
 	std::unique_ptr<Flex>                  sfx_file;    // Holds .wav sound effects.
+	// Action-specific samples share the normal mixer and cache, with separate IDs.
+	static constexpr int action_base = 65536;
+	static constexpr int island_base = 2 * action_base;
+	std::unique_ptr<Flex> action_file, island_file;
+	std::set<std::string> missing_sounds;
+	bool trace_sfx = false;
+	std::map<std::string, int> action_ids;
+	std::map<int, unsigned> next_take;
+	std::map<int, Pentagram::SoundGroup> action_groups;
+	void load_actions(bool island);
 	bool                                   relit_sfx = false;
 	// You never allocate an Audio object directly, you rather access it using
 	// get_ptr()
@@ -130,6 +141,14 @@ public:
 	}
 
 	void Init_sfx();
+	static bool is_action_sfx(int sample) {
+		return sample >= action_base;
+	}
+	void missing_sfx(const std::string& name);
+	void audit_sfx();
+	static int action_sfx(const std::string& action, int fallback);
+	static int combat_sfx(const std::string& action, int fallback = -1);
+	static int action_sfx(const char* kind, int source, int fallback);
 
 	bool using_relit_sfx() const {
 		return relit_sfx;
@@ -145,7 +164,8 @@ public:
 	void resume_audio();
 
 	sint32 copy_and_play_speech(const uint8* sound_data, uint32 len, bool, int volume = 255);
-	sint32 copy_and_play_sfx(const uint8* sound_data, uint32 len, bool, int volume = 255);
+	sint32 copy_and_play_sfx(const uint8* sound_data, uint32 len, bool, int volume = 255,
+							 Pentagram::SoundGroup group = Pentagram::SoundGroup::normal);
 	// Play a voice clip at the speech volume, panned (0-255 per side), without
 	// taking over the speech channel (for NPC barks).
 	sint32 copy_and_play_voice(const uint8* sound_data, uint32 len, int lvol, int rvol);

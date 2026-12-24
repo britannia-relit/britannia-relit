@@ -25,6 +25,7 @@
 #include <string>
 
 class Actor;
+class Tile_coord;
 class Configuration;
 class IDataSource;
 class ODataSource;
@@ -82,7 +83,8 @@ Verdict decide(const Key& key, int& count);
 void    tag(Actor* monster, const Key& key, bool counts);    // Link it to its egg.
 void    note_death(Actor* monster);                          // From Monster_actor::die.
 bool    keep_body(const Actor* monster);                     // Its corpse stays.
-int     present(const Key& key);                             // Live monsters of this batch.
+// Count live members of this batch. If any are present, also report the first one's tile on request.
+int                present(const Key& key, Tile_coord* first = nullptr);
 bool    survivors_pending(const Key& key);                   // Some are missing: hatch without a roll.
 bool    is_permanent(int shape);                             // Slain for good (data/respawn.txt).
 std::optional<Key> key_of(const Actor* monster);

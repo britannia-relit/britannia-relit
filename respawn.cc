@@ -277,7 +277,7 @@ namespace Respawn {
 		return it == registry.end() ? nullptr : &it->second;
 	}
 
-	int present(const Key& key) {
+	int present(const Key& key, Tile_coord* first) {
 		int count = 0;
 		for (Monster_actor* m = Monster_actor::get_first_in_world(); m; m = m->get_next_in_world()) {
 			if (m->is_dead()) {
@@ -285,6 +285,9 @@ namespace Respawn {
 			}
 			const auto k = key_of(m);
 			if (k && !(*k < key) && !(key < *k)) {
+				if (first && !count) {
+					*first = m->get_tile();
+				}
 				++count;
 			}
 		}

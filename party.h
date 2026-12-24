@@ -178,6 +178,7 @@ public:
 		return first_gap + party_id;
 	}
 	static bool can_yield(Actor* npc);
+	static bool make_room(Actor* npc, int direction = -1);
 	void get_followers(int dir, const Tile_coord& from);
 	void reset_trail() {
 		trail_length = 0;

@@ -380,6 +380,9 @@ public:
 		imported_map data;
 		const bool   is_imported = get_imported_shape_data(shapenum, data);
 		if (is_imported) {
+			if (data.pointer_offset < 0) {
+				return nullptr;
+			}
 			assert(!imported_shapes.empty());    // For safety.
 		} else {
 			assert(!shapes.empty());
@@ -401,7 +404,9 @@ public:
 		get_shape(shapenum, 0);    // Force it into memory.
 		imported_map data;
 		if (get_imported_shape_data(shapenum, data)) {
-			return imported_shapes[data.pointer_offset].get_num_frames();
+			// A missing optional archive leaves its imports registered
+			// without backing shapes. Library scans should skip them.
+			return data.pointer_offset < 0 ? 0 : imported_shapes[data.pointer_offset].get_num_frames();
 		} else {
 			return shapes[shapenum].get_num_frames();
 		}

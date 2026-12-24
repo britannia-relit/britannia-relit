@@ -1,0 +1,25 @@
+# Extra townspeople, added to the game when it is set up if they are not
+# there yet (matched by name). Once added they live on in the save.
+#
+#   person <shape> <like> <name>
+#       <shape> the figure they wear; <like> an NPC whose abilities,
+#       temper and movement they share.
+#   <hour> <schedule> <x> <y> [z]
+#       from this hour (0, 3, 6 ... 21) on, this schedule at this place,
+#       until the next listed hour. Schedules: sleep, wander, loiter,
+#       tend_shop, eat_at_inn, sit, stand, patrol, preach, desk_work ...
+#
+# A person whose figure isn't loaded (a shape past the game's own, from
+# a patch that isn't installed) is left out.
+
+[bg]
+
+# Anselm, a travelling cloth merchant (figure 1024, made from the game's
+# own art by figures/build_patch.py). Lodges at the Wayfarer's Inn, sells
+# in the street by the market, sups at the Blue Boar.
+person 1024 38 Anselm
+	0	sleep		845 1365
+	6	wander		905 1300
+	9	loiter		905 1305
+	18	eat_at_inn	896 1367
+	21	sleep		845 1365

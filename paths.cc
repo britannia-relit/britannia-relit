@@ -27,6 +27,8 @@
 #include "Astar.h"
 #include "Zombie.h"
 #include "actors.h"
+#include "combat.h"
+#include "game.h"
 #include "gamemap.h"
 #include "gamewin.h"
 #include "ignore_unused_variable_warning.h"
@@ -35,12 +37,267 @@
 
 #include <cstdlib>
 
+namespace actor_space {
+	static Body body(Actor* actor, const Tile_coord& tile, int frame = -1) {
+		const Shape_info& info = actor->get_info();
+		if (frame < 0) {
+			frame = actor->get_framenum();
+		}
+		return {tile, info.get_3d_xtiles(frame), info.get_3d_ytiles(frame), std::max(1, info.get_3d_height())};
+	}
+
+	static bool cyclops_reach(Actor* attacker) {
+		return attacker->get_shapenum() == 501 && (GAME_BG || GAME_SI) && Game::get_modtitle().empty();
+	}
+
+	bool melee_contact(Actor* attacker, const Tile_coord& origin, Actor* target) {
+		return body(attacker, origin).melee_contact(body(target, target->get_tile()), cyclops_reach(attacker));
+	}
+
+	// A step updates the tile before the sprite arrives. Allow only a
+	// couple of pixels of settling before starting the wind-up.
+	bool drawn_close(Actor* attacker, Actor* target) {
+		auto* win = Game_window::get_instance();
+		if (!win->is_smooth_walk()) {
+			return true;
+		}
+		const auto now = win->get_frame_ticks();
+		const Body a   = body(attacker, attacker->get_tile());
+		const Body b   = body(target, target->get_tile());
+		Offset     u, v;
+		attacker->get_walk_offset(now, u.x, u.y);
+		target->get_walk_offset(now, v.x, v.y);
+		const auto delta = from_tile(b.tile, a.tile);
+		const int  dx    = delta.x + v.x - u.x;
+		const int  dy    = delta.y + v.y - u.y;
+		return std::max({dx - b.w * c_tilesize, -dx - a.w * c_tilesize, dy - b.h * c_tilesize, -dy - a.h * c_tilesize}) <= 2;
+	}
+
+	static Tile_coord planned_stop(Actor* actor) {
+		const auto dest = actor->is_moving() ? actor->get_dest() : actor->get_tile();
+		// Offscreen paths use negative coordinates.
+		return dest.tx < 0 || dest.ty < 0 ? actor->get_tile() : dest;
+	}
+
+	static bool fighting(Actor* a) {
+		return a->get_schedule_type() == Schedule::combat || a->get_schedule_type() == Schedule::duel;
+	}
+
+	static Actor_vector neighbours(const Tile_coord& tile, int radius) {
+		Actor_vector group;
+		// Invisible and transparent actors still occupy their ground.
+		Game_object::find_nearby_actors(group, tile, c_any_shapenum, radius, 32 | 128);
+		return group;
+	}
+
+	// Snapshot each friendly shot once per path search. A lane is a
+	// preference only, so a narrow doorway always remains usable.
+	void Nearby::note_shot(Actor* ally) {
+		const auto* combat = dynamic_cast<Combat_schedule*>(ally->get_schedule());
+		auto*       foe    = combat ? combat->prepared_shot() : nullptr;
+		if (!foe) {
+			return;
+		}
+		Zombie      path;
+		const auto  target = foe->get_block();
+		const auto  origin = ally->get_missile_tile(ally->get_direction(foe));
+		Tile_coord  tile;
+		bool        done;
+		if (path.NewPath(origin, foe->get_center_tile(), nullptr)) {
+			while (path.GetNextStep(tile, done) && !target.has_world_point(tile.tx, tile.ty, tile.tz)) {
+				shots.push_back(tile);
+			}
+		}
+	}
+
+	Nearby::Nearby(Actor* actor) : mover(body(actor, actor->get_tile())) {
+		auto*     window = Game_window::get_instance();
+		Actor*    group[EXULT_PARTY_MAX + 1];
+		const int count = window->get_party(group, 1);
+		others.reserve(count);
+		for (int i = 0; i < count; ++i) {
+			auto* a = group[i];
+			if (a != actor && !a->is_dead() && !a->is_pos_invalid() && a->get_map() == window->get_map()) {
+				others.push_back({body(a, a->get_tile()), planned_stop(a), true, false});
+				if (actor->is_in_party()) {
+					note_shot(a);
+				}
+			}
+		}
+	}
+
+	Nearby::Nearby(Actor* actor, const Tile_coord& centre, int radius, const Actor* contact)
+			: mover(body(actor, actor->get_tile())) {
+		for (auto* a : neighbours(centre, radius)) {
+			if (a == actor) {
+				continue;
+			}
+			const bool party = actor->is_in_party() && a->is_in_party();
+			const auto dest  = party || fighting(a) ? planned_stop(a) : a->get_tile();
+			others.push_back({body(a, a->get_tile()), dest, party, a == contact});
+			if (party) {
+				note_shot(a);
+			}
+		}
+	}
+
+	int Nearby::party_gap(const Tile_coord& tile) const {
+		Body next = mover;
+		next.tile = tile;
+		int gap   = 2;
+		for (const auto& n : others) {
+			if (!n.party) {
+				continue;
+			}
+			Body other = n.body;
+			if (next.same_level(other)) {
+				gap = std::min(gap, next.gap(other));
+			}
+			if (n.destination != other.tile) {
+				other.tile = n.destination;
+				if (next.same_level(other)) {
+					gap = std::min(gap, next.gap(other));
+				}
+			}
+		}
+		return gap;
+	}
+
+	// Only destinations are exclusive. A route may cross a reserved spot
+	// while it is still empty. The reservation dies with the movement action.
+	bool Nearby::reserved(const Tile_coord& tile) const {
+		Body next = mover;
+		next.tile = tile;
+		for (const auto& n : others) {
+			if (n.destination != n.body.tile) {
+				Body goal = n.body;
+				goal.tile = n.destination;
+				if (next.same_level(goal) && next.gap(goal) < 0) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// Check the contact ring against live footprints and reserved stops.
+	// An opening only permits a fresh path search, never a distant strike.
+	bool Nearby::front_full(Actor* attacker, Actor* target) const {
+		return !mover.has_contact_spot(body(target, target->get_tile()), cyclops_reach(attacker), [&](const Tile_coord& tile) {
+			return !reserved(tile) && cost(tile, tile, true) >= 0;
+		});
+	}
+
+	int Nearby::cost(const Tile_coord& from, const Tile_coord& to, bool combat, bool finish) const {
+		Body next            = mover;
+		next.tile            = to;
+		const Offset start   = from_tile(from, to);
+		int          penalty = 0;
+		for (const auto& n : others) {
+			const Body& b = n.body;
+			if (next.steps_on(from, b)) {
+				return -1;
+			}
+			if (next.same_level(b)) {
+				const int gap = next.gap(b);
+				if (next.leaves(from, b)) {
+					continue;
+				}
+				if (gap < 0 || (gap == 0 && start.x && start.y && crosses(next, start, b))) {
+					return -1;
+				}
+				// Leave room for another actor to pass. In a narrow corridor
+				// or at short weapon reach an adjacent tile remains usable.
+				if (gap == 0 && !n.contact) {
+					penalty = std::max(penalty, finish ? (n.party ? 9 : 6) : combat || n.party ? 2 : 1);
+				}
+			}
+			if (combat && finish && n.destination != b.tile) {
+				Body reserved = b;
+				reserved.tile = n.destination;
+				if (next.same_level(reserved)) {
+					const int gap = next.gap(reserved);
+					if (gap <= 0) {
+						penalty = std::max(penalty, gap < 0 ? 10 : 5);
+					}
+				}
+			}
+		}
+		for (const auto& shot : shots) {
+			if (next.in_firing_lane(shot)) {
+				return penalty + (finish ? 6 : 3);
+			}
+		}
+		return penalty;
+	}
+
+	// Knockback and retreat have no walking action. Keep the existing
+	// sub-tile position if a blow interrupts a step.
+	void displace(Actor* actor, const Tile_coord& to, int duration) {
+		auto*            win    = Game_window::get_instance();
+		const Tile_coord from   = actor->get_tile();
+		Offset           offset = from_tile(from, to);
+		int              dx, dy;
+		actor->get_walk_offset(win->get_frame_ticks(), dx, dy);
+		actor->move(to);
+		if (win->is_smooth_walk()) {
+			const int lift = (from.tz - to.tz) * 4;
+			actor->slide_from(offset.x + dx - lift, offset.y + dy - lift, duration);
+		}
+	}
+
+	bool blocked(Actor* actor, const Tile_coord& to, int frame, bool teleport) {
+		const Body       next  = body(actor, to, frame);
+		auto*            win   = Game_window::get_instance();
+		const auto       now   = win->get_frame_ticks();
+		const Tile_coord from  = teleport ? to : actor->get_tile();
+		Offset           start = from_tile(from, to);
+		if (!teleport && win->is_smooth_walk()) {
+			Offset drawn;
+			actor->get_walk_offset(now, drawn.x, drawn.y);
+			const int lift = (from.tz - to.tz) * 4;
+			start.x += drawn.x - lift;
+			start.y += drawn.y - lift;
+		}
+		// Shape dimensions use three bits per axis (1..8). Include
+		// neighbouring anchors whose owners are still finishing a step.
+		for (auto* a : neighbours(to, 10)) {
+			if (a == actor) {
+				continue;
+			}
+			const Body b = body(a, a->get_tile());
+			if (!next.same_level(b)) {
+				// A low animal is not a stair. Keep existing bridges usable.
+				if (!teleport && next.steps_on(from, b)) {
+					return true;
+				}
+				continue;
+			}
+			if (!teleport && next.leaves(from, b)) {
+				continue;
+			}
+			if (next.gap(b) < 0) {
+				return true;
+			}
+
+			Offset other;
+			if (win->is_smooth_walk()) {
+				a->get_walk_offset(now, other.x, other.y);
+			}
+			if (crosses(next, start, b, other)) {
+				return true;
+			}
+		}
+		return false;
+	}
+}    // namespace actor_space
+
 /*
  *  Create for given NPC.
  */
 
 Actor_pathfinder_client::Actor_pathfinder_client(Actor* n, int d, bool ign)
-		: Pathfinder_client(n->get_type_flags()), dist(d), npc(n), ignore_npcs(ign) {}
+		: Pathfinder_client(n->get_type_flags()), dist(d), npc(n), nearby(n, n->get_tile(), 16), ignore_npcs(ign) {}
 
 /*
  *  Figure when to give up.
@@ -139,16 +396,17 @@ int Actor_pathfinder_client::get_step_cost(
 		} else {
 			cost += ret;
 		}
+	} else {
+		const int space = nearby.cost(from, to, false);
+		if (space < 0) {
+			return -1;
+		}
+		cost += space;
 	}
 	if (old_lift != to.tz) {
 		cost++;
 	}
-	// On the diagonal?
-	if (from.tx != to.tx || from.ty != to.ty) {
-		cost *= 3;    // Make it 50% more expensive.
-	} else {
-		cost *= 2;
-	}
+	cost *= actor_space::travel_cost(from, to);
 	if (poison && to.tz == 0) {
 		cost *= 2;    // And avoid poison if possible.
 	}
@@ -169,28 +427,7 @@ int Actor_pathfinder_client::get_step_cost(
  */
 
 int Actor_pathfinder_client::estimate_cost(const Tile_coord& from, const Tile_coord& to) const {
-	int dx = to.tx - from.tx;
-	if (dx < -c_num_tiles / 2) {    // Wrap around the world.
-		dx += c_num_tiles;
-	} else if (dx < 0) {
-		dx = -dx;
-	}
-	int dy = to.ty - from.ty;
-	if (dy < -c_num_tiles / 2) {
-		dy += c_num_tiles;
-	} else if (dy < 0) {
-		dy = -dy;
-	}
-	int larger;
-	int smaller;    // Start with larger.
-	if (dy <= dx) {
-		larger  = dx;
-		smaller = dy;
-	} else {
-		larger  = dy;
-		smaller = dx;
-	}
-	return 2 * larger + smaller;    // Straight = 2, diag = 3.
+	return actor_space::travel_cost(from, to);
 }
 
 /*
@@ -198,7 +435,10 @@ int Actor_pathfinder_client::estimate_cost(const Tile_coord& from, const Tile_co
  */
 
 bool Actor_pathfinder_client::at_goal(const Tile_coord& tile, const Tile_coord& goal) const {
-	return (goal.tz == -1 ? tile.distance_2d(goal) : tile.distance(goal)) <= dist;
+	if ((goal.tz == -1 ? tile.distance_2d(goal) : tile.distance(goal)) > dist) {
+		return false;
+	}
+	return !dist || npc->get_party_id() < 0 || !nearby.reserved(tile);
 }
 
 /*
@@ -210,22 +450,9 @@ int Onecoord_pathfinder_client::estimate_cost(
 		const Tile_coord& to    // Should be the goal.
 ) const {
 	if (to.tx == -1) {    // Just care about Y?
-		// Cost = 2/tile.
-		int dy = to.ty - from.ty;
-		if (dy < -c_num_tiles / 2) {
-			dy += c_num_tiles;
-		} else if (dy < 0) {
-			dy = -dy;
-		}
-		return 2 * dy;
+		return 2 * std::abs(Tile_coord::delta(from.ty, to.ty));
 	} else if (to.ty == -1) {
-		int dx = to.tx - from.tx;
-		if (dx < -c_num_tiles / 2) {
-			dx += c_num_tiles;
-		} else if (dx < 0) {
-			dx = -dx;
-		}
-		return 2 * dx;
+		return 2 * std::abs(Tile_coord::delta(from.tx, to.tx));
 	} else {    // Shouldn't get here.
 		return Actor_pathfinder_client::estimate_cost(from, to);
 	}
@@ -499,16 +726,8 @@ bool Fast_pathfinder_client::at_goal(const Tile_coord& tile, const Tile_coord& g
 static void Get_closest_edge(const Block& fromvol, const Block& tovol, Tile_coord& pos1, Tile_coord& pos2) {
 	const int ht1 = fromvol.h;
 	const int ht2 = tovol.h;
-	if (pos2.tx < pos1.tx) {    // Going left?
-		pos1.tx = fromvol.x;
-	} else {    // Right?
-		pos2.tx = tovol.x;
-	}
-	if (pos2.ty < pos1.ty) {    // Going north?
-		pos1.ty = fromvol.y;
-	} else {    // South.
-		pos2.ty = tovol.y;
-	}
+	actor_space::closest_edges(pos1.tx, pos2.tx, fromvol.w, tovol.w);
+	actor_space::closest_edges(pos1.ty, pos2.ty, fromvol.d, tovol.d);
 	// Needed for sails.
 	if (pos2.tz < pos1.tz) {    // Going down?
 		pos2.tz += ht2 - 1;
@@ -680,11 +899,31 @@ bool Fast_pathfinder_client::is_straight_path(
  */
 
 bool Fast_pathfinder_client::is_straight_path(Game_object* from, Game_object* to) {
-	const Block fromvol = from->get_block();
-	const Block tovol   = to->get_block();
-	Tile_coord  pos1(from->get_tile());
+	return is_straight_path(from, to, from->get_tile());
+}
+
+// Test the same line of attack before committing to a new position.
+// The attacker's current footprint will be vacant after the move.
+static bool clear_line(Game_object* from, Game_object* to, const Tile_coord& origin, bool missile,
+					   Tile_coord* obstruction = nullptr) {
+	const Block actual = from->get_block();
+	const Block fromvol(
+			FIX_COORD(origin.tx - actual.w + 1), FIX_COORD(origin.ty - actual.d + 1), origin.tz, actual.w, actual.d, actual.h);
+	const Block tovol = to->get_block();
+	Tile_coord  pos1(origin);
 	Tile_coord  pos2(to->get_tile());
-	Get_closest_edge(fromvol, tovol, pos1, pos2);
+	if (missile) {
+		// Match Projectile_effect::init, translating the launch point to
+		// a prospective firing position when evaluating a route.
+		const auto here = from->get_tile();
+		pos1            = from->get_missile_tile(from->get_direction(to));
+		pos1.tx         = FIX_COORD(pos1.tx + origin.tx - here.tx);
+		pos1.ty         = FIX_COORD(pos1.ty + origin.ty - here.ty);
+		pos1.tz += origin.tz - here.tz;
+		pos2 = to->get_center_tile();
+	} else {
+		Get_closest_edge(fromvol, tovol, pos1, pos2);
+	}
 
 	Game_map* gmap = Game_window::get_instance()->get_map();
 	Zombie    path;
@@ -694,11 +933,47 @@ bool Fast_pathfinder_client::is_straight_path(Game_object* from, Game_object* to
 	Tile_coord t;    // Check each tile.
 	bool       done;
 	while (path.GetNextStep(t, done)) {
-		if (!tovol.has_world_point(t.tx, t.ty, t.tz) && !fromvol.has_world_point(t.tx, t.ty, t.tz) && gmap->is_tile_occupied(t)) {
-			return false;    // Blocked.
+		if (tovol.has_world_point(t.tx, t.ty, t.tz)) {
+			if (missile) {
+				return true;
+			}
+			continue;
+		}
+		if (!actual.has_world_point(t.tx, t.ty, t.tz) && !fromvol.has_world_point(t.tx, t.ty, t.tz) && gmap->is_tile_occupied(t)) {
+			if (obstruction) {
+				*obstruction = t;
+			}
+			return false;
 		}
 	}
-	return true;    // Looks okay.
+	return !missile;
+}
+
+bool Fast_pathfinder_client::is_straight_path(Game_object* from, Game_object* to, const Tile_coord& origin) {
+	return clear_line(from, to, origin, false);
+}
+
+// Only a moving ally in the flight path is worth waiting for. A wall,
+// stationary ally or enemy is an ordinary obstruction.
+bool Fast_pathfinder_client::ally_crossing(Actor* shooter, Game_object* target) {
+	Tile_coord tile(-1, -1, 0);
+	if (clear_line(shooter, target, shooter->get_tile(), true, &tile) || tile.tx < 0) {
+		return false;
+	}
+	Actor_vector actors;
+	Game_object::find_nearby_actors(actors, tile, c_any_shapenum, 8, 32 | 128);
+	for (auto* other : actors) {
+		if (other != shooter && other != target && other->is_moving() && other->can_act()
+			&& other->get_effective_alignment() == shooter->get_effective_alignment()
+			&& other->get_block().has_world_point(tile.tx, tile.ty, tile.tz) && other->get_dest() != other->get_tile()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool Fast_pathfinder_client::clear_missile_path(Game_object* from, Game_object* to, const Tile_coord& origin) {
+	return clear_line(from, to, origin, true);
 }
 
 /*
@@ -709,7 +984,8 @@ bool Fast_pathfinder_client::is_straight_path(Game_object* from, Game_object* to
 Monster_pathfinder_client::Monster_pathfinder_client(
 		Actor*            npc,    // 'Monster'.
 		const Tile_coord& dest, int dist)
-		: Fast_pathfinder_client(npc, dest, dist, npc->get_type_flags()), intelligence(npc->get_property(Actor::intelligence)) {}
+		: Fast_pathfinder_client(npc, dest, dist, npc->get_type_flags()), nearby(npc, npc->get_tile(), 16),
+		  intelligence(npc->get_property(Actor::intelligence)) {}
 
 /*
  *  Create client for combat pathfinding.
@@ -718,9 +994,42 @@ Monster_pathfinder_client::Monster_pathfinder_client(
 Monster_pathfinder_client::Monster_pathfinder_client(
 		Actor*       attacker,
 		int          reach,    // Weapon reach in tiles.
-		Game_object* opponent)
-		: Fast_pathfinder_client(attacker, opponent, reach, attacker->get_type_flags()),
-		  intelligence(attacker->get_property(Actor::intelligence)) {}
+		Game_object* target, bool require_clear_shot, int melee_reach, bool physical)
+		: Fast_pathfinder_client(attacker, target, reach, attacker->get_type_flags()),
+		  nearby(attacker, target ? target->get_tile() : attacker->get_tile(), 20,
+				 target && reach == 1 ? target->as_actor() : nullptr),
+		  attacker(attacker), opponent(target), clear_shot(require_clear_shot), physical(physical), reach(reach),
+		  melee_reach(melee_reach), intelligence(attacker->get_property(Actor::intelligence)) {}
+
+bool Monster_pathfinder_client::front_full() const {
+	return opponent && opponent->as_actor() && nearby.front_full(attacker, opponent->as_actor());
+}
+
+bool Monster_pathfinder_client::at_goal(const Tile_coord& tile, const Tile_coord& goal) const {
+	if (!opponent) {
+		return Fast_pathfinder_client::at_goal(tile, goal);
+	}
+	const int distance = attacker->distance_from(tile, opponent);
+	if (distance > reach || distance < min_distance || nearby.reserved(tile)) {
+		return false;
+	}
+	if (flank && opponent->as_actor()) {
+		const auto centre = tile + Tile_coord(-((get_axtiles() - 1) / 2), -((get_aytiles() - 1) / 2), 0);
+		if (!actor_space::angle_bonus(opponent->as_actor()->get_dir_facing(), opponent->get_direction(centre))) {
+			return false;
+		}
+	}
+	if (melee_reach > 0 && distance <= melee_reach && opponent->as_actor()) {
+		return actor_space::melee_contact(attacker, tile, opponent->as_actor()) && is_straight_path(attacker, opponent, tile);
+	}
+	return !clear_shot
+		   || (physical && opponent->as_actor() ? clear_missile_path(attacker, opponent, tile)
+												: is_straight_path(attacker, opponent, tile));
+}
+
+int Monster_pathfinder_client::estimate_cost(const Tile_coord& from, const Tile_coord& to) const {
+	return actor_space::travel_cost(from, to);
+}
 
 /*
  *  Figure when to give up.
@@ -728,17 +1037,17 @@ Monster_pathfinder_client::Monster_pathfinder_client(
 
 int Monster_pathfinder_client::get_max_cost(int cost_to_goal    // From estimate_cost().
 ) const {
-	int max_cost = 2 * cost_to_goal;    // Don't try to hard.
+	int max_cost = 2 * cost_to_goal;
 	// Use intelligence.
-	max_cost += intelligence / 2;
+	max_cost += intelligence;
 	Game_window* gwin = Game_window::get_instance();
 	// Limit to 3/4 screen width.
-	const int scost = ((3 * gwin->get_width()) / 4) / c_tilesize;
+	const int scost = 2 * ((3 * gwin->get_width()) / 4) / c_tilesize;
 	if (max_cost > scost) {
 		max_cost = scost;
 	}
-	if (max_cost < 18) {    // But not too small.
-		max_cost = 18;
+	if (max_cost < 36) {    // But not too small.
+		max_cost = 36;
 	}
 	return max_cost;
 }
@@ -757,7 +1066,8 @@ int Monster_pathfinder_client::get_step_cost(
 ) const {
 	if (Map_chunk::is_blocked(get_axtiles(), get_aytiles(), get_aztiles(), from, to, get_move_flags())) {
 		return -1;
-	} else {
-		return 1;
 	}
+	const bool finish = opponent && attacker->distance_from(to, opponent) <= reach;
+	const int  space  = nearby.cost(from, to, opponent != nullptr, finish);
+	return space < 0 ? -1 : actor_space::travel_cost(from, to) + 2 * space;
 }

@@ -665,13 +665,17 @@ bool CheatScreen::InputHandlers::Shape::OnInput(SDL_Keycode key_sym) {
 
 		Integer::Parse();
 		if (shapenum == -1) {
+			const auto* first = sman->get_shapes().get_shape(value);
+			if (!first) {
+				throw MenuCommandException{invalidmsg};
+			}
 			shapenum = value;
 			Integer::clear();
 			promptmsg = Strings::ENTER_FRAME;
 			val_min   = 0;
 			val_max   = sman->get_shapes().get_num_frames(shapenum) - 1;
 
-			if (sman->get_shapes().get_shape(shapenum)->is_rle() && val_max == 31) {
+			if (first->is_rle() && val_max == 31) {
 				// Allow reflection framenums for RLE shapes with 31 frames
 				val_max |= 32;
 			}

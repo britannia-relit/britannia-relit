@@ -10,6 +10,8 @@
 #endif
 
 #include "terrain.h"
+#include "relief/giant-tree.h"
+#include "game.h"
 
 #include "actors.h"
 #include "barge.h"
@@ -148,24 +150,36 @@ namespace {
 		}
 	}
 
+	// Only the centre chunk reads the result. The input is binary, so
+	// nearest marked x on each row needs just a left and right sweep.
+	// Keep all input rows for the exact vertical distance transform.
 	void Distances(std::vector<double>& d) {
-		std::array<double, Corners> f;
-		std::array<double, Corners> out;
 		for (int y = 0; y < Corners; y++) {
-			for (int x = 0; x < Corners; x++) {
-				f[size_t(x)] = d[size_t(y * Corners + x)];
+			double* row = d.data() + y * Corners;
+			int left = -1;
+			for (int x = 0; x < 2 * N; x++) {
+				if (row[x] == 0) {
+					left = x;
+				} else if (left >= 0 && x >= N) {
+					row[x] = (x - left) * (x - left);
+				}
 			}
-			Distances_1d(f.data(), out.data(), Corners);
-			for (int x = 0; x < Corners; x++) {
-				d[size_t(y * Corners + x)] = out[size_t(x)];
+			int right = -1;
+			for (int x = Corners - 1; x >= N; x--) {
+				if (row[x] == 0) {
+					right = x;
+				} else if (right >= 0 && x < 2 * N) {
+					row[x] = std::min(row[x], double((right - x) * (right - x)));
+				}
 			}
 		}
-		for (int x = 0; x < Corners; x++) {
+		std::array<double, Corners> f, out;
+		for (int x = N; x < 2 * N; x++) {
 			for (int y = 0; y < Corners; y++) {
 				f[size_t(y)] = d[size_t(y * Corners + x)];
 			}
 			Distances_1d(f.data(), out.data(), Corners);
-			for (int y = 0; y < Corners; y++) {
+			for (int y = N; y < 2 * N; y++) {
 				d[size_t(y * Corners + x)] = out[size_t(y)];
 			}
 		}
@@ -300,11 +314,72 @@ uint64 Terrain::key_of(int cx, int cy) const {
 	return (uint64(uint32(map_num)) << 32) | uint64(Wrap_chunk(cy) * c_num_chunks + Wrap_chunk(cx));
 }
 
+void Terrain::clear_offsets() {
+	if (!offsets.empty()) {
+		offsets.clear();
+		invalidate();
+	}
+}
+
+void Terrain::adjust(const Heights& delta, int sign) {
+	std::unordered_set<int> touched;
+	for (const auto& [coord, amount] : delta) {
+		const auto [map, x, y] = coord;
+		const int    id        = y / N * c_num_chunks + x / N;
+		const uint64 key       = (uint64(uint32(map)) << 32) | uint64(id);
+		auto&        patch     = offsets[key];
+		int&         q         = patch.q[size_t(y % N * N + x % N)];
+		const int    previous  = q;
+		q += amount * sign;
+		patch.count += (q != 0) - (previous != 0);
+		if (!patch.count) {
+			offsets.erase(key);
+		}
+		if (map == map_num) {
+			touched.insert(id);
+		}
+	}
+	if (touched.empty()) {
+		return;
+	}
+	++sculpt_revision;
+	last_key   = ~uint64(0);
+	last_chunk = nullptr;
+	for (int id : touched) {
+		const int cx = id % c_num_chunks, cy = id / c_num_chunks;
+		// cap() reads this chunk and its three north/west neighbours.
+		// Re-sort objects around all four affected output chunks.
+		for (int j = -1; j <= 2; ++j) {
+			for (int i = -1; i <= 2; ++i) {
+				if (i >= 0 && i <= 1 && j >= 0 && j <= 1) {
+					chunks.erase(key_of(cx + i, cy + j));
+				}
+				sorted.erase(Wrap_chunk(cy + j) * c_num_chunks + Wrap_chunk(cx + i));
+			}
+		}
+	}
+}
+
+int Terrain::offset_q(int tx, int ty) const {
+	const auto it = offsets.find(key_of(tx / N, ty / N));
+	return it == offsets.end() ? 0 : it->second.q[size_t(ty % N * N + tx % N)];
+}
+
+std::optional<int> Terrain::editable_height_q(int tx, int ty) {
+	tx             = Wrap(tx);
+	ty             = Wrap(ty);
+	const size_t i = size_t(ty % N * N + tx % N);
+	if (raw(tx / N, ty / N).wet[i]) {
+		return std::nullopt;
+	}
+	return settled(tx / N, ty / N).q[i] + offset_q(tx, ty);
+}
+
 const Terrain::Chunk_heights& Terrain::chunk(int cx, int cy) {
 	cx               = Wrap_chunk(cx);
 	cy               = Wrap_chunk(cy);
 	const uint64 key = key_of(cx, cy);
-	if (key == last_key && last_chunk && last_chunk->complete) {
+	if (key == last_key && last_chunk && (last_chunk->complete || last_chunk->seen == read_count)) {
 		return *last_chunk;
 	}
 	auto it = chunks.find(key);
@@ -316,8 +391,10 @@ const Terrain::Chunk_heights& Terrain::chunk(int cx, int cy) {
 	// second for nothing.)  This one is capped from its own and the chunks
 	// west, north and north-west of it, each settled from the land round it.
 	if (it == chunks.end() || (!it->second.complete && read_count != it->second.seen)) {
-		if (chunks.size() > 4096) {
+		if (it == chunks.end() && chunks.size() > 4096) {
 			chunks.clear();
+			last_chunk = nullptr;
+			it = chunks.end();
 		}
 		Chunk_heights c;
 		const uint64  start = SDL_GetPerformanceCounter();
@@ -473,8 +550,10 @@ void Terrain::cap(int cx, int cy, Chunk_heights& out) {
 	out.complete = true;
 	for (int j = 0; j < 2; j++) {
 		for (int i = 0; i < 2; i++) {
-			const Chunk_heights& r    = settled(cx - 1 + i, cy - 1 + j);
-			const bool           self = i == 1 && j == 1;
+			const Chunk_heights& r      = settled(cx - 1 + i, cy - 1 + j);
+			const auto           patch  = offsets.find(key_of(cx - 1 + i, cy - 1 + j));
+			const auto*          source = patch == offsets.end() ? nullptr : &raw(cx - 1 + i, cy - 1 + j);
+			const bool           self   = i == 1 && j == 1;
 			out.complete              = out.complete && r.complete;
 			for (int y = 0; y < N; y++) {
 				for (int x = 0; x < N; x++) {
@@ -483,7 +562,9 @@ void Terrain::cap(int cx, int cy, Chunk_heights& out) {
 					// this chunk was pulled down, a step at its east and south
 					// edges till all were made again.  So none is taken from it
 					// meanwhile.)
-					h[size_t((j * N + y) * W + i * N + x)] = self || r.complete ? r.q[size_t(y * N + x)] : 1 << 12;
+					const size_t index                     = size_t(y * N + x);
+					const int    delta                     = !source || source->wet[index] ? 0 : patch->second.q[index];
+					h[size_t((j * N + y) * W + i * N + x)] = self || r.complete ? std::clamp(r.q[index] + delta, 0, 255) : 1 << 12;
 				}
 			}
 		}
@@ -623,55 +704,41 @@ void Terrain::make(int cx, int cy, Raw_heights& out) {
 	// tiles is at 0.
 	// (Built tiles: kept for settle(), which holds the land level round
 	// them.)
-	constexpr uint8    kind_of[3] = {Water, Built, Mountain};
-	std::vector<double> dist[3];
-	for (const int k : {2, 0}) {
-		dist[k].assign(size_t(Corners * Corners), 1e10);
-		bool any = false;
-		for (int y = 0; y < Corners; y++) {
-			for (int x = 0; x < Corners; x++) {
-				bool touches = false;
-				for (int dy = -1; dy <= 0 && !touches; dy++) {
-					for (int dx = -1; dx <= 0 && !touches; dx++) {
-						const int tx = x + dx;
-						const int ty = y + dy;
-						touches = tx >= 0 && ty >= 0 && tx < Win && ty < Win && (kinds[size_t(ty * Win + tx)] & kind_of[k]);
-					}
-				}
-				if (touches) {
-					dist[k][size_t(y * Corners + x)] = 0;
-					any                              = true;
-				}
+	// Mark all four corners of each matching tile in one pass. Skip
+	// transforms for uniform regions, including most non-desert land.
+	std::vector<double> water_dist(Corners * Corners, 1e10);
+	std::vector<double> rock_dist(Corners * Corners, 1e10);
+	std::vector<double> desert(Corners * Corners, 1e10);
+	auto mark = [](std::vector<double>& d, int i) {
+		d[i] = d[i + 1] = d[i + Corners] = d[i + Corners + 1] = 0;
+	};
+	int waters = 0, mountains = 0, sands = 0;
+	for (int y = 0; y < Win; y++) {
+		for (int x = 0; x < Win; x++) {
+			const auto k = kinds[size_t(y * Win + x)];
+			const int i = y * Corners + x;
+			if (k & Water) {
+				mark(water_dist, i);
+				++waters;
 			}
-		}
-		// (None of it in the window, as in most of the open country:
-		// every corner's far from it as it is.  A quarter less to make,
-		// over a few jumps round the map.)
-		if (any) {
-			Distances(dist[k]);
-		}
-	}
-	// How deep in the desert each corner is: how far from ground that isn't.
-	std::vector<double> desert(size_t(Corners * Corners), 1e10);
-	int                 edges = 0;
-	for (int y = 0; y < Corners; y++) {
-		for (int x = 0; x < Corners; x++) {
-			bool edge = false;
-			for (int dy = -1; dy <= 0 && !edge; dy++) {
-				for (int dx = -1; dx <= 0 && !edge; dx++) {
-					const int tx = x + dx;
-					const int ty = y + dy;
-					edge = tx >= 0 && ty >= 0 && tx < Win && ty < Win && !(kinds[size_t(ty * Win + tx)] & Desert);
-				}
+			if (k & Mountain) {
+				mark(rock_dist, i);
+				++mountains;
 			}
-			if (edge) {
-				desert[size_t(y * Corners + x)] = 0;
-				edges++;
+			if (k & Desert) {
+				++sands;
+			} else {
+				mark(desert, i);
 			}
 		}
 	}
-	// (No desert in the window, or nothing else: all at 0, or all far.)
-	if (edges > 0 && edges < Corners * Corners) {
+	if (waters && waters < Win * Win) {
+		Distances(water_dist);
+	}
+	if (mountains && mountains < Win * Win) {
+		Distances(rock_dist);
+	}
+	if (sands && sands < Win * Win) {
 		Distances(desert);
 	}
 	// Long dune faces across the prevailing wind (frame.glsl). Bend the
@@ -702,8 +769,8 @@ void Terrain::make(int cx, int cy, Raw_heights& out) {
 	for (int y = 0; y < N; y++) {
 		for (int x = 0; x < N; x++) {
 			const size_t w      = size_t((N + y) * Corners + N + x);
-			const float  water  = std::min(float(std::sqrt(dist[0][w])), Far);
-			const float  rocks  = std::min(float(std::sqrt(dist[2][w])), Far);
+			const float  water  = std::min(float(std::sqrt(water_dist[w])), Far);
+			const float  rocks  = std::min(float(std::sqrt(rock_dist[w])), Far);
 			const float  X      = float(Wrap(wx0 + N + x));
 			const float  Y      = float(Wrap(wy0 + N + y));
 			float        n      = 0;
@@ -727,6 +794,7 @@ void Terrain::make(int cx, int cy, Raw_heights& out) {
 			const float under = Smoothstep(0.0f, reach, rocks);
 			const float h     = ((hills + dunes) * under + foot) * k_scale;
 			out.land[size_t(y * N + x)]  = uint16(std::clamp(int(std::lround(h * 4.0f)), 0, 65535));
+			out.wet[size_t(y * N + x)] = water == 0;
 			out.wkeep[size_t(y * N + x)] = uint8(std::lround(keep * 255.0f));
 		}
 	}
@@ -804,21 +872,33 @@ int Terrain::site(int tx, int ty) {
 	const int               gap = 2 * int(std::ceil(std::clamp(tuning.clear, 0.0f, Far - 1.0f))) + 2;
 	constexpr int           big = 64;
 	std::vector<int>        tiles{key};
-	std::unordered_set<int> in{key};
+	// A site search stops as soon as its extent reaches big. Store
+	// visited tiles in that local window plus one search radius, and
+	// remember empty tiles too. Neighbourhoods overlap heavily in towns.
+	const int radius = big + std::max(gap, 3);
+	const int side   = 2 * radius + 1;
+	std::vector<uint8> seen(size_t(side * side), 0);
+	seen[size_t(radius * side + radius)] = 1;
 	int                     x0 = 0, x1 = 0, y0 = 0, y1 = 0;    // Its extent, from tx, ty.
 	bool                    too_big = false;
 	auto                    from    = [](int a, int b) {    // b - a, the short way round the world.
         return (b - a + c_num_tiles + c_num_tiles / 2) % c_num_tiles - c_num_tiles / 2;
 	};
 	for (size_t i = 0; i < tiles.size() && !too_big; i++) {
+		const int cx = from(tx, tiles[i] % c_num_tiles);
+		const int cy = from(ty, tiles[i] / c_num_tiles);
 		for (int dy = -gap; dy <= gap && !too_big; dy++) {
+			auto* row = seen.data() + (radius + cy + dy) * side + radius + cx;
 			for (int dx = -gap; dx <= gap && !too_big; dx++) {
+				if (row[dx]) {
+					continue;
+				}
+				row[dx] = 1;
 				const int t = offset(tiles[i], dx, dy);
-				if (!in.count(t) && get(t).built[in_chunk(t)]) {
-					in.insert(t);
+				if (get(t).built[in_chunk(t)]) {
 					tiles.push_back(t);
-					const int rx = from(tx, t % c_num_tiles);
-					const int ry = from(ty, t / c_num_tiles);
+					const int rx = cx + dx;
+					const int ry = cy + dy;
 					x0           = std::min(x0, rx);
 					x1           = std::max(x1, rx);
 					y0           = std::min(y0, ry);
@@ -1134,8 +1214,10 @@ float Terrain::at_px(float wx, float wy) {
 	const int   ty = int(std::floor(fy));
 	const float u  = fx - float(tx);
 	const float v  = fy - float(ty);
-	const float a  = float(corner_q(tx, ty)) + float(corner_q(tx + 1, ty) - corner_q(tx, ty)) * u;
-	const float b  = float(corner_q(tx, ty + 1)) + float(corner_q(tx + 1, ty + 1) - corner_q(tx, ty + 1)) * u;
+	const int   nw = corner_q(tx, ty);
+	const int   sw = corner_q(tx, ty + 1);
+	const float a  = float(nw) + float(corner_q(tx + 1, ty) - nw) * u;
+	const float b  = float(sw) + float(corner_q(tx + 1, ty + 1) - sw) * u;
 	return 0.25f * (a + (b - a) * v);
 }
 
@@ -1210,9 +1292,11 @@ void Terrain::describe(int tx, int ty, std::ostream& out) {
 	if (on) {
 		const int          wx = Wrap(tx), wy = Wrap(ty);
 		const size_t       i  = size_t((wy % N) * N + wx % N);
-		const Raw_heights& r  = raw(wx / N, wy / N);
+		const auto         base = settled(wx / N, wy / N).q[i];
+		const Raw_heights& r    = raw(wx / N, wy / N);
 		out << "; made " << r.land[i] * 0.25f << " (water hold " << int(r.wkeep[i]) << ", built " << int(r.built[i])
-			<< (r.complete ? "" : ", partial") << "), settled " << settled(wx / N, wy / N).q[i] * 0.25f;
+			<< (r.complete ? "" : ", partial") << "), settled " << base * 0.25f;
+		out << ", delta " << offset_q(wx, wy) * 0.25f;
 		if (r.built[i]) {
 			bool        whole = true;
 			const int   id    = site(wx, wy);
@@ -1357,7 +1441,7 @@ int Terrain::under_object(const Game_object* obj) {
 		const float ground = at_px((float(c.tx) + 0.5f) * c_tilesize, (float(c.ty) + 0.5f) * c_tilesize);
 		return int(std::lround(ground + (float(base) - ground) * float(b->get_lift()) / cruise));
 	}
-	const Tile_coord t = obj->get_tile();
+	Tile_coord t = obj->get_tile();
 	if (const Actor* actor = obj->as_actor()) {
 		int                dx   = 0;
 		int                dy   = 0;
@@ -1367,8 +1451,14 @@ int Terrain::under_object(const Game_object* obj) {
 		}
 		return int(std::lround(at_px((float(t.tx) + 0.5f) * c_tilesize + float(dx), (float(t.ty) + 0.5f) * c_tilesize + float(dy))));
 	}
-	const Shape_info& info  = obj->get_info();
-	const int         frame = obj->get_framenum();
+	const int  frame  = obj->get_framenum();
+	const bool branch = GAME_BG && obj->get_shapenum() == 643 && relit::giant_shape(643, frame);
+	if (branch) {
+		const auto part = relit::giant_part(frame);
+		t.tx += part.root_dx(obj->get_lift());
+		t.ty += part.root_dy(obj->get_lift());
+	}
+	const Shape_info& info  = branch ? ShapeID::get_info(631) : obj->get_info();
 	const int         xs    = std::max(info.get_3d_xtiles(frame), 1);
 	const int         ys    = std::max(info.get_3d_ytiles(frame), 1);
 	// (The corners' average: on the lowest, a big thing on a steep slope sank

@@ -36,6 +36,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "game.h"
 #include "gamemap.h"
 #include "gamewin.h"
+#include "ready.h"
+#include "monstinf.h"
+#include "weaponinf.h"
 #include "ignore_unused_variable_warning.h"
 #include "ucmachine.h"
 #include "ucsched.h"
@@ -133,7 +136,7 @@ Spellbook_object::Spellbook_object(
 		unsigned char* c,       // Circle spell flags.
 		unsigned char  bmark    // Spell bookmark.
 		)
-		: Ireg_game_object(shapenum, framenum, shapex, shapey, lft), bookmark(bmark == 255 ? -1 : bmark) {
+		: Ireg_game_object(shapenum, framenum, shapex, shapey, lft), bookmark(bmark < 9 * 8 ? bmark : -1) {
 	memcpy(circles, c, sizeof(circles));
 	// Point to reagent table.
 	reagents = GAME_SI ? si_reagents : bg_reagents;
@@ -179,6 +182,110 @@ int Spellbook_object::remove_spell(int spell    // 0-71
 	}
 	circles[circle] ^= (1 << num);
 	return 1;
+}
+
+namespace {
+	// Only directed attacks belong here. The original scripts for some
+	// bookmarks implement the spellbook event but ignore the weapon event.
+	struct Attack_spell {
+		int bookmark;
+		int status;
+		int damage_shape;
+		bool book_event;
+	};
+
+	constexpr Attack_spell bg_attacks[] = {
+			{18, -1, 856, false},                  // Fire Blast
+			{24, Obj_flags::cursed, -1, true},
+			{28, Obj_flags::paralyzed, -1, false},
+			{30, Obj_flags::poisoned, -1, true},
+			{31, Obj_flags::asleep, -1, true},
+			{33, -1, 807, false},                  // Lightning
+			{40, Obj_flags::charmed, -1, true},
+			{57, -1, 527, false},                  // Death Bolt
+			{70, -1, 287, false}};                 // Sword Strike
+	constexpr Attack_spell si_attacks[] = {
+			{11, -1, 856, false},                  // Cold Blast
+			{17, Obj_flags::cursed, -1, true},
+			{21, Obj_flags::paralyzed, -1, false},
+			{22, Obj_flags::asleep, -1, true},
+			{40, Obj_flags::charmed, -1, true},    // Betray
+			{54, -1, -1, true},                    // Vibrate, direct inventory effect
+			{55, -1, 807, false},                  // Lightning
+			{57, -1, 527, false},                  // Mind Blast
+			{63, -1, 287, false}};                 // Swordstrike
+
+	const Attack_spell* attack_info(int spell) {
+		if (!GAME_BG && !GAME_SI) {
+			return nullptr;
+		}
+		for (const auto& entry : (GAME_SI ? si_attacks : bg_attacks)) {
+			if (entry.bookmark == spell) {
+				return &entry;
+			}
+		}
+		return nullptr;
+	}
+}
+
+// Both the spellbook and combat invoke these functions. Only the stock
+// directed damage spells use the blast cue as part of their wind-up.
+int Spellbook_object::damage_spell_shape(int function) {
+	const auto* info = attack_info(function - BaseSpellsUsecode);
+	return info && Game::get_modtitle().empty() ? info->damage_shape : -1;
+}
+
+int Spellbook_object::attack_spell() const {
+	return attack_info(bookmark) ? bookmark : -1;
+}
+
+bool Spellbook_object::is_status_spell() const {
+	const auto* info = attack_info(bookmark);
+	return info && info->status >= 0;
+}
+
+bool Spellbook_object::can_affect(Actor* target) const {
+	const auto* info = attack_info(bookmark);
+	if (!info || !target || target->is_dead()) {
+		return false;
+	}
+	if (info->status >= 0) {
+		return !target->get_flag(Obj_flags::protection) && !target->get_flag(info->status)
+			   && !target->immune_to_status(info->status);
+	}
+	if (info->damage_shape < 0) {    // Vibrate needs something to dislodge.
+		for (int hand : {lhand, rhand}) {
+			auto* held = target->get_readied(hand);
+			if (held && held->get_info().get_weapon_info()) {
+				return true;
+			}
+		}
+		return false;
+	}
+	const auto* monster = target->get_info().get_monster_info_safe();
+	if (monster->cant_die() || (GAME_BG && bookmark == 57 && monster->death_safe())) {
+		return false;
+	}
+	const auto* weapon = ShapeID::get_info(info->damage_shape).get_weapon_info();
+	return !weapon || !weapon->get_damage() || target->is_immune(weapon->get_damage_type()) != 1;
+}
+
+Spellbook_object* Spellbook_object::readied_attack(Actor* actor, bool check_cost) {
+	for (int hand : {lhand, rhand}) {
+		auto* item = actor->get_readied(hand);
+		auto* book = item ? item->as_spellbook() : nullptr;
+		if (book && book->attack_spell() >= 0 && (!check_cost || book->can_do_spell(actor))) {
+			return book;
+		}
+	}
+	return nullptr;
+}
+
+const char* Spellbook_object::unavailable_reason(Actor* actor) const {
+	if (bookmark < 0 || !has_spell(bookmark) || actor->get_level() < bookmark / 8) {
+		return "cannot cast that spell";
+	}
+	return actor->get_property(Actor::mana) < bookmark / 8 + (GAME_SI ? 1 : 0) ? "needs mana" : "needs reagents";
 }
 
 /*
@@ -276,7 +383,18 @@ void Spellbook_object::execute_spell(
 		ucmachine->intercept_click_on_item(nullptr);
 	}
 
-	ucmachine->call_usecode(Get_usecode(spell), act, in_combat ? Usecode_machine::weapon : Usecode_machine::double_click);
+	const auto* info = in_combat ? attack_info(spell) : nullptr;
+	const auto event = in_combat && !(info && info->book_event) ? Usecode_machine::weapon : Usecode_machine::double_click;
+	auto* previous = info ? Usecode_script::find(act) : nullptr;
+	const auto target = info ? shared_from_obj(act->get_target()) : nullptr;
+	ucmachine->call_usecode(Get_usecode(spell), act, event);
+	if (info) {
+		// The script list is newest first. Other work queued on this actor
+		// must not extend spell recovery or consume a pending spell target.
+		for (auto* scr = Usecode_script::find(act); scr && scr != previous; scr = Usecode_script::find(act, scr)) {
+			scr->bind_cast(Get_usecode(spell), target.get(), info->status >= 0 || info->damage_shape >= 0);
+		}
+	}
 
 	// Restore previous intercept_item.
 	ucmachine->restore_intercept(oldtarg, oldtile);

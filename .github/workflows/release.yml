@@ -133,7 +133,7 @@ jobs:
           # the AppImage's AppRun, or the game itself.
           ln -s usr/share/britannia-relit/exult AppDir/data
           ln -s ../share/britannia-relit/exult AppDir/usr/bin/data
-          test -f AppDir/data/exult.flx && test -f AppDir/data/hd_lights.txt && test -d AppDir/data/luts && test -d AppDir/data/relit_sounds && test -f AppDir/data/relitsfx.flx && test -f AppDir/data/relit_sounds/ambient/day.ogg
+          test -f AppDir/data/exult.flx && test -f AppDir/data/hd_lights.txt && test -d AppDir/data/luts && test -d AppDir/data/relit_sounds && test -f AppDir/data/relitsfx.flx && test -f AppDir/data/relitsfxsi.flx && test -f AppDir/data/bgactions.flx && test -f AppDir/data/siactions.flx && test -f AppDir/data/relit_sounds/ambient/day.ogg
           cp desktop/info.exult.exult.png britannia-relit.png
           cat > britannia-relit.desktop <<'EOF'
           [Desktop Entry]

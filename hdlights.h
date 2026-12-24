@@ -109,8 +109,8 @@ public:
 	// Does this shape and frame let daylight in (open walls: lattices,
 	// rails)?  (As well as the shapes above, in all their frames.)
 	bool is_daylight(int shape, int frame);
-	// Is this shape shut (closed shutters), letting only a little daylight in?
-	bool is_shut(int shape);
+	// Is this frame shut (closed shutters), letting only a little daylight in?
+	bool is_shut(int shape, int frame);
 	// Is this shape glass (flasks, bottles): drawn see-through?
 	bool is_glass(int shape);
 	// Is this shape gold (coins, nuggets, bars): it shines and sparkles?
@@ -182,6 +182,7 @@ private:
 	std::vector<std::pair<int, int>>      windows;             // (shape, frame or -1).
 	std::vector<std::pair<int, int>>      solid_shades;        // (shape, frame or -1).
 	std::vector<std::pair<int, int>>      daylight_frames;     // (shape, frame).
+	std::vector<std::pair<int, int>>      shut_frames;
 	std::vector<bool>                     hidden;              // By shape.
 	std::vector<bool>                     swarm;               // By shape.
 	std::vector<bool>                     sway;                // By shape.

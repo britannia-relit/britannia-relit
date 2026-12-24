@@ -38,6 +38,7 @@
 #include "ignore_unused_variable_warning.h"
 #include "imagewin/gbuffer.h"
 #include "npcdollinf.h"
+#include "relit_sounds.h"
 #include "objiter.h"
 #include "shapeinf.h"
 #include "utils.h"
@@ -405,7 +406,7 @@ const char* Voice_over::ambience_name() const {
 		return "snow";
 	}
 	const int  hour  = gw->get_clock()->get_hour();
-	const bool night = hour < 6 || hour >= 20;
+	const bool night = Relit_sounds::supported_game() ? Relit_sounds::nighttime() : (hour < 6 || hour >= 20);
 	switch (surroundings()) {
 	case Place::shore:
 		return night ? "shore_night" : "shore";
@@ -532,7 +533,7 @@ void Voice_over::conversation_started() {
 	// conversation is still fading out.
 	ambient_target = 1;
 	start_fade();
-	if (!ambience || audio->is_playing(ambient_id)) {
+	if (!ambience || audio->is_playing(ambient_id) || Relit_sounds::exploration_ambience_playing()) {
 		return;
 	}
 	// Plainer soundscapes to fall back on when one isn't in the pack.
@@ -560,16 +561,16 @@ void Voice_over::conversation_started() {
 			}
 		}
 	}
-	// The voice pack's own loop first, then the one that comes with the game.
+	// Keep dialogue independent of the campaign's environmental sounds.
 	std::string found;
 	for (const auto& name : names) {
-		for (const std::string dir : {root + "ambient/", std::string("<DATA>/relit_sounds/ambient/")}) {
-			if (U7exists(dir + name + ".ogg")) {
-				found = dir + name + ".ogg";
-				break;
-			}
+		const auto file = name + ".ogg";
+		if (!audio->using_relit_sfx() && U7exists(root + "ambient/" + file)) {
+			found = root + "ambient/" + file;
+			break;
 		}
-		if (!found.empty()) {
+		if (U7exists("<DATA>/relit_sounds/ambient/" + file)) {
+			found = "<DATA>/relit_sounds/ambient/" + file;
 			break;
 		}
 	}
@@ -578,6 +579,9 @@ void Voice_over::conversation_started() {
 	}
 	std::vector<char> data;
 	if (found.empty() || !load(found, data)) {
+		if (audio->using_relit_sfx()) {
+			audio->missing_sfx(std::string("ambient/") + want);
+		}
 		return;
 	}
 	// At the fade's current level (silent if it's just starting).

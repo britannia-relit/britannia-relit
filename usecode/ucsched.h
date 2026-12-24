@@ -26,6 +26,7 @@
 #include <memory>
 
 class Game_object;
+class Actor;
 class Usecode_value;
 class Usecode_internal;
 using Game_object_weak = std::weak_ptr<Game_object>;
@@ -47,6 +48,13 @@ class Usecode_script : public Time_sensitive {
 	bool                   must_finish;     // 1 to finish before deleting.
 	bool                   killed_barks;    // 1 to prevent barks from showing.
 	int                    delay;           // Used for restoring.
+	int                    sound_origin = -1;    // Function that queued the script, if known.
+	// Transient association for a spell launched by the combat schedule.
+	bool combat_cast = false;
+	bool pending_release = false;
+	int  release_sfx = -1;    // Spell sound waiting for this script's attack.
+	Game_object_weak spell_target;
+	void interrupt_cast(Actor* actor, const char* cause);
 	// For restore:
 	Usecode_script(Game_object* item, Usecode_value* cd, int findex, int nhalt, int del);
 
@@ -54,11 +62,17 @@ public:
 	Usecode_script(Game_object* o, Usecode_value* cd = nullptr);
 	~Usecode_script() override;
 	void start(long delay = 1);    // Start after 'delay' msecs.
+	void set_sound_origin(int id) {
+		sound_origin = id;
+	}
 
 	long get_delay() const {
 		return delay;
 	}
 
+	void bind_cast(int function, Game_object* target, bool projectile);
+	static bool casting(const Actor* actor);
+	static void cancel_cast(Actor* actor);
 	void halt();    // Stop executing.
 
 	bool is_no_halt() const {    // Is the 'no_halt' flag set?

@@ -403,6 +403,9 @@ for /f "tokens=* delims=" %%u in ('git ls-remote --get-url') do echo #define GIT
     <ClCompile Include="..\..\combat.cc" />
     <ClCompile Include="..\..\tactical.cc" />
     <ClCompile Include="..\..\respawn.cc" />
+    <ClCompile Include="..\..\townsfolk.cc" />
+    <ClCompile Include="..\..\worldpeople.cc" />
+    <ClCompile Include="..\..\worldeditor.cc" />
     <ClCompile Include="..\..\treelayer.cc" />
     <ClCompile Include="..\..\setupscreen.cc" />
     <ClCompile Include="..\..\screencap.cc" />
@@ -642,6 +645,9 @@ for /f "tokens=* delims=" %%u in ('git ls-remote --get-url') do echo #define GIT
     <ClInclude Include="..\..\combat_opts.h" />
     <ClInclude Include="..\..\tactical.h" />
     <ClInclude Include="..\..\respawn.h" />
+    <ClInclude Include="..\..\townsfolk.h" />
+    <ClInclude Include="..\..\worldpeople.h" />
+    <ClInclude Include="..\..\worldeditor.h" />
     <ClInclude Include="..\..\treelayer.h" />
     <ClInclude Include="..\..\setupscreen.h" />
     <ClInclude Include="..\..\screencap.h" />
@@ -887,4 +893,4 @@ for /f "tokens=* delims=" %%u in ('git ls-remote --get-url') do echo #define GIT
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets" />
-</Project>
+</Project>

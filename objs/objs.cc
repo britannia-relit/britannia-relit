@@ -25,9 +25,11 @@
 #endif
 
 #include "objs.h"
+#include "worldassets.h"
 
 #include "Audio.h"
 #include "Gump_manager.h"
+#include "actor-space.h"
 #include "actors.h"
 #include "ammoinf.h"
 #include "animate.h"
@@ -214,34 +216,24 @@ static inline void delta_check(int delta1, int size1, int size2, short& coord1, 
 	}
 }
 
-static inline void delta_wrap_check(
-		int dir,    // Neg. if coord2 < coord1.
-		int size1, int size2, short& coord1, short& coord2) {
-	// NOTE: An obj's tile is it's lower-right corner.
-	if (dir > 0) {    // Coord2 > coord1.
-		coord2 = (coord2 - size2 + c_num_tiles) % c_num_tiles;
-	} else if (dir < 0) {
-		coord1 = (coord1 - size1 + c_num_tiles) % c_num_tiles;
-	}
-}
-
 /*
  *  Calculate distance to object taking 3D size in consideration.
  *  U7 & SI verified.
  */
 
 int Game_object::distance(const Game_object* o2) const {
-	Tile_coord        t1    = get_tile();
+	return distance_from(get_tile(), o2);
+}
+
+int Game_object::distance_from(Tile_coord t1, const Game_object* o2) const {
 	Tile_coord        t2    = o2->get_tile();
 	const Shape_info& info1 = get_info();
 	const Shape_info& info2 = o2->get_info();
 	const int         f1    = get_framenum();
 	const int         f2    = o2->get_framenum();
-	const int         dx    = Tile_coord::delta(t1.tx, t2.tx);
-	const int         dy    = Tile_coord::delta(t1.ty, t2.ty);
 	const int         dz    = t1.tz - t2.tz;
-	delta_wrap_check(dx, info1.get_3d_xtiles(f1) - 1, info2.get_3d_xtiles(f2) - 1, t1.tx, t2.tx);
-	delta_wrap_check(dy, info1.get_3d_ytiles(f1) - 1, info2.get_3d_ytiles(f2) - 1, t1.ty, t2.ty);
+	actor_space::closest_edges(t1.tx, t2.tx, info1.get_3d_xtiles(f1), info2.get_3d_xtiles(f2));
+	actor_space::closest_edges(t1.ty, t2.ty, info1.get_3d_ytiles(f1), info2.get_3d_ytiles(f2));
 	delta_check(dz, info1.get_3d_height(), info2.get_3d_height(), t1.tz, t2.tz);
 	return t1.distance(t2);
 }
@@ -255,11 +247,9 @@ int Game_object::distance(Tile_coord t2) const {
 	Tile_coord        t1    = get_tile();
 	const Shape_info& info1 = get_info();
 	const int         f1    = get_framenum();
-	const int         dx    = Tile_coord::delta(t1.tx, t2.tx);
-	const int         dy    = Tile_coord::delta(t1.ty, t2.ty);
 	const int         dz    = t1.tz - t2.tz;
-	delta_wrap_check(dx, info1.get_3d_xtiles(f1) - 1, 0, t1.tx, t2.tx);
-	delta_wrap_check(dy, info1.get_3d_ytiles(f1) - 1, 0, t1.ty, t2.ty);
+	actor_space::closest_edges(t1.tx, t2.tx, info1.get_3d_xtiles(f1), 1);
+	actor_space::closest_edges(t1.ty, t2.ty, info1.get_3d_ytiles(f1), 1);
 	delta_check(dz, info1.get_3d_height(), 0, t1.tz, t2.tz);
 	return t1.distance(t2);
 }
@@ -290,19 +280,30 @@ int Game_object::get_direction(const Tile_coord& t2) const {
  */
 
 int Game_object::get_facing_direction(Game_object* o2) const {
-	const Tile_coord t1     = get_tile();
-	const TileRect   torect = o2->get_footprint();
-	if (torect.x + torect.w <= t1.tx && t1.ty >= torect.y && t1.ty < torect.y + torect.h) {
-		return static_cast<int>(west);
-	} else if (t1.tx < torect.x && t1.ty >= torect.y && t1.ty < torect.y + torect.h) {
-		return static_cast<int>(east);
-	} else if (torect.y + torect.h <= t1.ty && t1.tx >= torect.x && t1.tx < torect.w + torect.h) {
-		return static_cast<int>(south);
-	} else if (t1.ty < torect.y && t1.tx >= torect.x && t1.tx < torect.w + torect.h) {
-		return static_cast<int>(north);
-	} else {
-		return get_direction(o2);
+	const Tile_coord here  = get_tile();
+	const Tile_coord there = o2->get_tile();
+	const int        dx    = Tile_coord::delta(here.tx, there.tx);
+	const int        dy    = Tile_coord::delta(here.ty, there.ty);
+	const auto       a     = get_block();
+	const auto       b     = o2->get_block();
+	// If the footprints line up on one axis, face the near edge.
+	if (dy > -a.d && dy < b.d) {
+		if (dx <= -a.w) {
+			return west;
+		}
+		if (dx >= b.w) {
+			return east;
+		}
 	}
+	if (dx > -a.w && dx < b.w) {
+		if (dy <= -a.d) {
+			return north;
+		}
+		if (dy >= b.d) {
+			return south;
+		}
+	}
+	return get_direction(o2);
 }
 
 /*
@@ -1003,6 +1004,9 @@ void Game_object::paint_bbox(int pix) {
  */
 
 void Game_object::activate(int event) {
+	if (World_assets::foreign(get_shapenum())) {
+		return;    // Scenery from another game has no local usecode.
+	}
 	if (edit()) {
 		return;    // Map-editing.
 	}
@@ -1612,6 +1616,47 @@ int Game_object::figure_hit_points(
 	return delta;
 }
 
+Game_object* Game_object::weapon_impact(Game_object* attacker, int weapon, int ammo, bool ranged) {
+	// Non-explosive bolts resolve here. Keep contact audible even when
+	// the target resists, without adding the generic physical hit.
+	if (ranged && (weapon == 856 || weapon == 527)) {
+		const int spell = Audio::combat_sfx("spell-impact/" + std::to_string(weapon));
+		if (spell >= 0) {
+			Audio::get_ptr()->play_sound_effect(spell, get_center_tile());
+			return attacked(attacker, weapon, ammo, false);
+		}
+	}
+	Actor*      actor = as_actor();
+	std::string cue   = (ranged ? "missile-impact/" : "melee-impact/") + std::to_string(weapon);
+	if (actor) {
+		const auto specific = cue + "/target/" + std::to_string(get_shapenum());
+		if (Audio::action_sfx(specific, -1) >= 0) {
+			cue = specific;
+		}
+	}
+	if (actor && attacker && !ranged) {
+		const auto source = cue + "/source/" + std::to_string(attacker->get_shapenum());
+		if (Audio::action_sfx(source, -1) >= 0) {
+			cue = source;
+		}
+	}
+	if (!actor || Audio::action_sfx(cue, -1) < 0) {
+		play_hit_sfx(weapon, ranged);
+		return attacked(attacker, weapon, ammo, false);
+	}
+
+	// A fully absorbed blow already plays the armor sound. Use the original
+	// position for damaging hits, since a lethal blow may remove the actor.
+	// Both callers keep a shared reference through the attack.
+	const auto pos = get_center_tile();
+	const int  hp  = actor->get_property(Actor::health);
+	auto*      result = attacked(attacker, weapon, ammo, false);
+	if (actor->get_property(Actor::health) < hp || actor->is_dead()) {
+		Audio::get_ptr()->play_sound_effect(Audio::combat_sfx(cue), pos);
+	}
+	return result;
+}
+
 void Game_object::play_hit_sfx(int weapon, bool ranged) {
 	const Weapon_info* winf = weapon >= 0 ? ShapeID::get_info(weapon).get_weapon_info() : nullptr;
 	if (winf && winf->get_damage()) {
@@ -1623,7 +1668,9 @@ void Game_object::play_hit_sfx(int weapon, bool ranged) {
 		} else {
 			sfx = Audio::game_sfx(4);
 		}
-		Object_sfx::Play(this, sfx);
+		// Start on the collision tick, before attacked() can remove the
+		// target. A queued object sound would miss the first impact frame.
+		Audio::get_ptr()->play_sound_effect(Audio::action_sfx("hit", weapon, sfx), get_center_tile());
 	}
 }
 

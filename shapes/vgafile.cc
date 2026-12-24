@@ -30,6 +30,7 @@
 #include "endianio.h"
 #include "exceptions.h"
 #include "ibuf8.h"
+#include "relief/creature-frame.h"
 #include "palette.h"
 
 #include <algorithm>
@@ -494,6 +495,7 @@ void Shape_frame::paint_rle(
 		}
 	}
 
+	relit::PoseScope pose(this, win, xoff, yoff);
 	win->paint_rle(xoff, yoff, data.get());
 }
 
@@ -515,6 +517,7 @@ void Shape_frame::paint_rle_remapped(
 		}
 	}
 
+	relit::PoseScope pose(this, win, xoff, yoff);
 	win->paint_rle_remapped(xoff, yoff, data.get(), trans);
 }
 
@@ -552,6 +555,7 @@ void Shape_frame::paint_rle_translucent(
 			return;
 		}
 	}
+	relit::PoseScope pose(this, win, xoff, yoff);
 	// First pix. value to transform.
 	const int    xfstart = 0xff - xfcnt;
 	const uint8* in      = data.get();

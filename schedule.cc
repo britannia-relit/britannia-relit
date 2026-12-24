@@ -50,6 +50,7 @@
 #include "items.h"
 #include "monstinf.h"
 #include "path.h"
+#include "party.h"
 #include "paths.h"
 #include "schedule.h"
 #include "sleeplapse.h"
@@ -77,9 +78,8 @@ bool                Sleep_schedule::sleep_interrupted = false;
 
 namespace {
 	// Setting drop sfx and sfx volume for all schedules
-	inline int drop_sfx_id() {
-		static const int id = Audio::game_sfx(74);
-		return id;
+	inline int drop_sfx_id(const char* action = "npc-puts-down-item") {
+		return Audio::action_sfx(action, Audio::game_sfx(74));
 	}
 
 	inline int sfx_vol() {
@@ -779,6 +779,7 @@ void Follow_avatar_schedule::now_what() {
 	const int        dist2lead = av->distance(pos);
 	if (!av->is_moving() &&    // Avatar stopped.
 		dist2lead <= 12) {     // And we're already close enough.
+		Party_manager::make_room(npc);
 		return;
 	}
 	const uint32 curtime = SDL_GetTicks();    // Want the REAL time here.
@@ -2141,7 +2142,7 @@ void Miner_schedule::now_what() {
 		signed char frames[20];    // Use pick.
 		const int   dir        = npc->get_direction(ore_obj.get());
 		int         cnt        = npc->get_attack_frames(toolshape, false, dir, frames);
-		const int   attack_sfx = Audio::game_sfx(5);
+		const int   attack_sfx = Audio::action_sfx("strike-ore", Audio::game_sfx(5));
 		if (cnt) {
 			frames[cnt++] = npc->get_dir_framenum(dir, Actor::standing);
 			npc->set_action(new Frames_actor_action(frames, cnt, 200, nullptr, attack_sfx, sfx_vol(), 0, ore_obj.get()));
@@ -4094,7 +4095,7 @@ void Sew_schedule::now_what() {
 		if (pact) {
 			npc->set_action(new Sequence_actor_action(
 					pact, new Pickup_actor_action(bale_obj, 250), new Frames_actor_action(0x02, 1, bale_obj),
-					new Pickup_actor_action(bale_obj, bale_obj->get_tile(), 250, false, drop_sfx_id(), sfx_vol())));
+					new Pickup_actor_action(bale_obj, bale_obj->get_tile(), 250, false, drop_sfx_id("set-down-wool"), sfx_vol())));
 		}
 		break;
 	}
@@ -4117,7 +4118,7 @@ void Sew_schedule::now_what() {
 			npc->start(250, 2500);
 			return;
 		}
-		const int spin_sfx = Audio::game_sfx(97);
+		const int spin_sfx = Audio::action_sfx("spin-thread", Audio::game_sfx(97));
 
 		auto** a = new Actor_action*[5];
 		a[0]     = new Group_actor_action(
@@ -4172,7 +4173,7 @@ void Sew_schedule::now_what() {
 		Actor_action*    pact = Path_walking_actor_action::create_path(npcpos, lpos, cost);
 		if (pact) {
 			auto**    a        = new Actor_action*[7];
-			const int loom_sfx = Audio::game_sfx(102);
+			const int loom_sfx = Audio::action_sfx("weave-cloth", Audio::game_sfx(102));
 			a[0]               = pact;
 			a[1]               = new Face_pos_actor_action(loom_obj, 250);
 			a[2]               = new Group_actor_action(
@@ -4227,7 +4228,7 @@ void Sew_schedule::now_what() {
 		if (pact) {
 			npc->set_action(new Sequence_actor_action(
 					pact, new Face_pos_actor_action(work_table_obj, 250),
-					new Pickup_actor_action(cloth_obj.get(), cpos, 250, false, drop_sfx_id(), sfx_vol())));
+					new Pickup_actor_action(cloth_obj.get(), cpos, 250, false, drop_sfx_id("set-down-cloth"), sfx_vol())));
 		}
 		state = set_to_sew;
 		break;
@@ -4309,10 +4310,10 @@ void Sew_schedule::now_what() {
 
 			if (pact) {
 				npc->set_action(new Sequence_actor_action(
-						pact, new Pickup_actor_action(shears_obj.get(), drop, 250, false, drop_sfx_id(), sfx_vol())));
+						pact, new Pickup_actor_action(shears_obj.get(), drop, 250, false, drop_sfx_id("set-down-shears"), sfx_vol())));
 			} else {
 				delete pact;
-				npc->set_action(new Pickup_actor_action(shears_obj.get(), drop, 250, false, drop_sfx_id(), sfx_vol()));
+				npc->set_action(new Pickup_actor_action(shears_obj.get(), drop, 250, false, drop_sfx_id("set-down-shears"), sfx_vol()));
 			}
 			break;
 		}
@@ -4360,7 +4361,7 @@ void Sew_schedule::now_what() {
 		const Tile_coord cpos(rx, ry, wares_table_obj->get_lift() + info.get_3d_height());
 		if (pact) {
 			npc->set_action(new Sequence_actor_action(
-					pact, new Pickup_actor_action(cloth_obj.get(), cpos, 250, true, drop_sfx_id(), sfx_vol())));
+					pact, new Pickup_actor_action(cloth_obj.get(), cpos, 250, true, drop_sfx_id("set-down-cloth"), sfx_vol())));
 		}
 		// cloth = Game_object_shared();    // Leave it be.
 		break;
@@ -4645,7 +4646,7 @@ void Bake_schedule::now_what() {
 			npc->add(dough_obj.get(), true);
 			dough_obj->set_quality(50);    // doesn't save okay_to_take
 			npc->set_action(new Sequence_actor_action(
-					pact, new Pickup_actor_action(dough_obj.get(), tablepos, 250, false, drop_sfx_id(), sfx_vol())));
+					pact, new Pickup_actor_action(dough_obj.get(), tablepos, 250, false, drop_sfx_id("set-down-dough"), sfx_vol())));
 		} else {
 			// not good... try again
 			delay = 2500;
@@ -4783,7 +4784,7 @@ void Bake_schedule::now_what() {
 		const Tile_coord t = Map_chunk::find_spot(spot_on_table, 0, 377, 0, 0);
 		if (t.tx != -1 && t.tz == spot_on_table.tz) {
 			npc->set_action(new Sequence_actor_action(
-					pact, new Pickup_actor_action(dough_in_oven_obj.get(), spot_on_table, 250, false, drop_sfx_id(), sfx_vol())));
+					pact, new Pickup_actor_action(dough_in_oven_obj.get(), spot_on_table, 250, false, drop_sfx_id("remove-bread-from-oven"), sfx_vol())));
 			dough_in_oven = Game_object_weak();
 			state         = get_dough;
 		} else {
@@ -4902,7 +4903,7 @@ void Bake_schedule::now_what() {
 
 		if (pact) {
 			npc->set_action(new Sequence_actor_action(
-					pact, new Pickup_actor_action(dough_obj.get(), cpos, 250, false, drop_sfx_id(), sfx_vol())));
+					pact, new Pickup_actor_action(dough_obj.get(), cpos, 250, false, drop_sfx_id("set-down-dough"), sfx_vol())));
 
 			dough_obj->set_quality(51);    // doesn't save okay_to_take
 			dough_in_oven = dough;
@@ -5003,10 +5004,10 @@ void Forge_schedule::now_what() {
 
 			if (pact) {
 				npc->set_action(new Sequence_actor_action(
-						pact, new Pickup_actor_action(blank_obj.get(), bpos, 250, false, drop_sfx_id(), sfx_vol())));
+						pact, new Pickup_actor_action(blank_obj.get(), bpos, 250, false, drop_sfx_id("set-down-sword-blank"), sfx_vol())));
 			} else {
 				delete pact;
-				npc->set_action(new Pickup_actor_action(blank_obj.get(), bpos, 250, false, drop_sfx_id(), sfx_vol()));
+				npc->set_action(new Pickup_actor_action(blank_obj.get(), bpos, 250, false, drop_sfx_id("set-down-sword-blank"), sfx_vol()));
 			}
 		}
 		state = use_bellows;
@@ -5076,7 +5077,7 @@ void Forge_schedule::now_what() {
 
 		const Tile_coord tpos        = bellows_obj->get_tile() + Tile_coord(3, 0, 0);
 		Actor_action*    pact        = Path_walking_actor_action::create_path(npcpos, tpos, cost);
-		const int        bellows_sfx = Audio::game_sfx(47);
+		const int        bellows_sfx = Audio::action_sfx("pump-bellows", Audio::game_sfx(47));
 
 		if (pact) {
 			auto** a = new Actor_action*[35];
@@ -5195,7 +5196,7 @@ void Forge_schedule::now_what() {
 		const TileRect    foot = anvil_obj->get_footprint();
 		const Shape_info& info = anvil_obj->get_info();
 		const Tile_coord  bpos(foot.x + 2, foot.y, anvil_obj->get_lift() + info.get_3d_height());
-		npc->set_action(new Pickup_actor_action(blank_obj.get(), bpos, 250, false, drop_sfx_id(), sfx_vol()));
+		npc->set_action(new Pickup_actor_action(blank_obj.get(), bpos, 250, false, drop_sfx_id("set-down-sword-blank"), sfx_vol()));
 		state = place_tongs;
 		break;
 	}
@@ -5241,10 +5242,10 @@ void Forge_schedule::now_what() {
 
 			if (pact) {
 				npc->set_action(new Sequence_actor_action(
-						pact, new Pickup_actor_action(tongs_obj.get(), drop, 250, false, drop_sfx_id(), sfx_vol())));
+						pact, new Pickup_actor_action(tongs_obj.get(), drop, 250, false, drop_sfx_id("set-down-tongs"), sfx_vol())));
 			} else {
 				delete pact;
-				npc->set_action(new Pickup_actor_action(tongs_obj.get(), drop, 250, false, drop_sfx_id(), sfx_vol()));
+				npc->set_action(new Pickup_actor_action(tongs_obj.get(), drop, 250, false, drop_sfx_id("set-down-tongs"), sfx_vol()));
 			}
 			break;
 		}
@@ -5313,7 +5314,7 @@ void Forge_schedule::now_what() {
 		if (cnt) {
 			npc->set_action(new Frames_actor_action(frames, cnt));
 		}
-		const int hammer_sfx = Audio::game_sfx(45);
+		const int hammer_sfx = Audio::action_sfx("strike-anvil", Audio::game_sfx(45));
 
 		auto** a = new Actor_action*[9];
 		a[0]     = new Frames_actor_action(frames, cnt, 250, nullptr, hammer_sfx, sfx_vol(), 0, anvil_obj);
@@ -5354,10 +5355,10 @@ void Forge_schedule::now_what() {
 
 			if (pact) {
 				npc->set_action(new Sequence_actor_action(
-						pact, new Pickup_actor_action(hammer_obj.get(), drop, 250, false, drop_sfx_id(), sfx_vol())));
+						pact, new Pickup_actor_action(hammer_obj.get(), drop, 250, false, drop_sfx_id("set-down-hammer"), sfx_vol())));
 			} else {
 				delete pact;
-				npc->set_action(new Pickup_actor_action(hammer_obj.get(), drop, 250, false, drop_sfx_id(), sfx_vol()));
+				npc->set_action(new Pickup_actor_action(hammer_obj.get(), drop, 250, false, drop_sfx_id("set-down-hammer"), sfx_vol()));
 			}
 			break;
 		}
@@ -5402,7 +5403,7 @@ void Forge_schedule::now_what() {
 				bucket_obj->change_frame(1);
 			}
 			if (drop_spot.tx != -1) {
-				npc->set_action(new Pickup_actor_action(bucket_obj.get(), drop_spot, 250, false, drop_sfx_id(), sfx_vol()));
+				npc->set_action(new Pickup_actor_action(bucket_obj.get(), drop_spot, 250, false, drop_sfx_id("set-down-bucket"), sfx_vol()));
 			} else {
 				// If no free spot found, just remove it
 				bucket_obj->remove_this();
@@ -5447,7 +5448,7 @@ void Forge_schedule::now_what() {
 			return;
 		}
 		const int dir        = npc->get_direction(trough_obj);
-		const int splash_sfx = Audio::game_sfx(40);
+		const int splash_sfx = Audio::action_sfx("fill-trough", Audio::game_sfx(40));
 
 		// There is no well to use, so we fill it up in one go
 		if (!well_obj) {
@@ -5488,7 +5489,7 @@ void Forge_schedule::now_what() {
 		const int   dir       = npc->get_direction(trough_obj);
 		signed char npc_bow   = npc->get_dir_framenum(dir, Actor::bow_frame);
 		signed char npc_stand = npc->get_dir_framenum(dir, Actor::standing);
-		const int   steam_sfx = Audio::game_sfx(46);
+		const int   steam_sfx = Audio::action_sfx("quench-metal", Audio::game_sfx(46));
 
 		auto** a = new Actor_action*[4];
 		a[0]     = new Frames_actor_action(&npc_bow, 1, 250);
@@ -5543,8 +5544,8 @@ void Forge_schedule::now_what() {
 		if (cnt2) {
 			npc->set_action(new Frames_actor_action(frames2, cnt2));
 		}
-		const int well_sfx   = Audio::game_sfx(30);
-		const int splash_sfx = Audio::game_sfx(40);
+		const int well_sfx   = Audio::action_sfx("turn-well-crank", Audio::game_sfx(30));
+		const int splash_sfx = Audio::action_sfx("draw-well-water", Audio::game_sfx(40));
 
 		if (pact && pact2) {
 			Actor_action** a = nullptr;
@@ -5553,7 +5554,7 @@ void Forge_schedule::now_what() {
 				a    = new Actor_action*[15];
 				a[0] = new Face_pos_actor_action(well2_obj, 250);
 				a[1] = new Frames_actor_action(&npc_reach, 1, 250);
-				a[2] = new Frames_actor_action(0x01, 50, well2_obj, drop_sfx_id(), sfx_vol());
+				a[2] = new Frames_actor_action(0x01, 50, well2_obj, drop_sfx_id("move-well-handle"), sfx_vol());
 				a[3] = pact;
 				a[4] = new Group_actor_action(
 						new Frames_actor_action(frames, cnt), new Frames_actor_action(0x02, 5, well2_obj, well_sfx, sfx_vol()));
@@ -5569,13 +5570,13 @@ void Forge_schedule::now_what() {
 				a[10] = pact2;
 				a[11] = new Face_pos_actor_action(well2_obj, 250);
 				a[12] = new Frames_actor_action(&npc_reach, 1, 250);
-				a[13] = new Frames_actor_action(0x00, 50, well2_obj, drop_sfx_id(), sfx_vol());
+				a[13] = new Frames_actor_action(0x00, 50, well2_obj, drop_sfx_id("move-well-handle"), sfx_vol());
 				a[14] = nullptr;
 			} else {
 				a    = new Actor_action*[20];
 				a[0] = new Face_pos_actor_action(well2_obj, 250);
 				a[1] = new Frames_actor_action(&npc_reach, 1, 250);
-				a[2] = new Frames_actor_action(0x01, 50, well2_obj, drop_sfx_id(), sfx_vol());
+				a[2] = new Frames_actor_action(0x01, 50, well2_obj, drop_sfx_id("move-well-handle"), sfx_vol());
 				a[3] = pact;
 				a[4] = new Group_actor_action(
 						new Frames_actor_action(frames, cnt), new Frames_actor_action(0x02, 5, well2_obj, well_sfx, sfx_vol()));
@@ -5601,7 +5602,7 @@ void Forge_schedule::now_what() {
 				a[15] = pact2;
 				a[16] = new Face_pos_actor_action(well2_obj, 250);
 				a[17] = new Frames_actor_action(&npc_reach, 1, 250);
-				a[18] = new Frames_actor_action(0x00, 50, well2_obj, drop_sfx_id(), sfx_vol());
+				a[18] = new Frames_actor_action(0x00, 50, well2_obj, drop_sfx_id("move-well-handle"), sfx_vol());
 				a[19] = nullptr;
 			}
 			npc->set_action(new Sequence_actor_action(a));

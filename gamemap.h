@@ -195,6 +195,7 @@ public:
 
 	// Set new terrain chunk.
 	void  set_chunk_terrain(int cx, int cy, int chunknum);
+	int duplicate_chunk_terrain(int cx, int cy);
 	char* get_mapped_name(const char* from, char* to);
 	// Get ifixxxx/iregxx name.
 	char*       get_schunk_file_name(const char* prefix, int schunk, char* fname);

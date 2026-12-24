@@ -51,6 +51,7 @@ public:
 	}
 
 	void paint() override;
+	void help();
 
 	void close() override {
 		done = true;

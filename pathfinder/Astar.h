@@ -43,6 +43,12 @@ public:
 		return true;
 	}
 
+	// A combat approach stops within reach. Advertise the actual
+	// stopping tile so other combatants can choose another position.
+	void use_path_endpoint() {
+		dest = path.empty() ? src : path.back();
+	}
+
 	int get_num_steps() override;    // # of steps left to take.
 };
 

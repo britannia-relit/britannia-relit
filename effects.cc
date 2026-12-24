@@ -32,7 +32,9 @@
 #include "Zombie.h"
 #include "actors.h"
 #include "ammoinf.h"
+#include "cheat.h"
 #include "chunks.h"
+#include "combat.h"
 #include "dir.h"
 #include "egg.h"
 #include "game.h"
@@ -45,6 +47,7 @@
 #include "shapeinf.h"
 #include "ucmachine.h"
 #include "weaponinf.h"
+#include "tactical.h"
 
 #ifdef __GNUC__
 #	pragma GCC diagnostic push
@@ -252,23 +255,35 @@ int Effects_manager::get_weather() {
 }
 
 /**
- *  Check if there are any active sprite effects (non-weather).
+ *  Can the conversation safely wait for a sprite to finish?
  */
 
-bool Effects_manager::has_active_sprites() const {
-	return std::any_of(effects.cbegin(), effects.cend(), [](const auto& ef) {
-		return ef->is_sprite();
-	});
+bool Effects_manager::can_wait_for_sprites() const {
+	bool pending = false;
+	for (const auto& ef : effects) {
+		if (!ef->is_finite_sprite()) {
+			continue;
+		}
+		// The queue removes an event before dispatch. Explosion damage
+		// can start dialogue inside that dispatch, before the next frame
+		// is queued. Don't re-enter the queue or wait on our own caller.
+		if (!ef->in_queue()) {
+			return false;
+		}
+		pending = true;
+	}
+	// Map editing only advances the Avatar. A fade defers sprites.
+	return pending && !cheat.in_map_editor() && !gwin->get_pal()->is_faded_out();
 }
 
 /**
- *  Temporarily set/clear the 'always' flag on all active sprite effects.
+ *  Temporarily set/clear the 'always' flag on finite sprite effects.
  *  This allows sprites to animate when the time queue is paused.
  */
 
 void Effects_manager::set_sprites_always(bool tf) {
 	for (auto& ef : effects) {
-		if (ef->is_sprite()) {
+		if (ef->is_finite_sprite()) {
 			ef->set_always(tf);
 		}
 	}
@@ -409,7 +424,10 @@ void Sprites_effect::handle_event(unsigned long curtime, uintptr udata) {
 	if (pause_while_faded(curtime, udata)) {
 		return;
 	}
-	const int  delay         = gwin->get_std_delay();
+	advance_frame(curtime, udata, gwin->get_std_delay());
+}
+
+void Sprites_effect::advance_frame(unsigned long curtime, uintptr udata, int delay) {
 	const int  old_frame_num = sprite.get_framenum();
 	int        new_frame_num = old_frame_num;
 	const bool keep_going    = [&]() {    // Determine if we should keep going.
@@ -445,8 +463,8 @@ void Sprites_effect::handle_event(unsigned long curtime, uintptr udata) {
 	}();
 	//   match usecode animations.
 	if (!keep_going) {    // At end?
-		// Remove & delete this.
-		gwin->set_all_dirty();
+		// The last frame occupies the same bounds as a normal frame change.
+		add_dirty(old_frame_num);
 		auto ownHandle = eman->remove_effect(this);
 		return;
 	}
@@ -459,8 +477,8 @@ void Sprites_effect::handle_event(unsigned long curtime, uintptr udata) {
 	// Add deltas.
 	xoff += deltax;
 	yoff += deltay;
-	add_dirty(new_frame_num);    // Want to paint new frame.
 	sprite.set_frame(new_frame_num);
+	add_dirty(new_frame_num);    // Use the new bounds as the blast expands.
 	// Add back to queue for next time.
 	gwin->get_tqueue()->add(curtime + delay, this, udata);
 }
@@ -499,7 +517,7 @@ static inline int get_explosion_shape(int weap, int proj) {
 
 static inline int get_explosion_sfx(int weap, int proj) {
 	const int shp = proj >= 0 ? proj : (weap >= 0 ? weap : 704);
-	return ShapeID::get_info(shp).get_explosion_sfx();
+	return Audio::action_sfx("explosion", shp, ShapeID::get_info(shp).get_explosion_sfx());
 }
 
 /**
@@ -538,9 +556,14 @@ void Explosion_effect::handle_event(
 	}
 	const int frnum = sprite.get_framenum();
 	if (!frnum) {    // Max. volume, with stereo position.
-		Audio::get_ptr()->play_sound_effect(exp_sfx, pos, AUDIO_MAX_VOLUME);
+		Relit_sounds::disturbance(pos);
+		const int sound = Audio::combat_sfx("spell-impact/" + std::to_string(weapon), exp_sfx);
+		if (sound >= 0) {
+			Audio::get_ptr()->play_sound_effect(sound, pos, AUDIO_MAX_VOLUME);
+		}
 	}
-	if (frnum == frames / 4) {
+	const int impact = frames / 4;
+	if (frnum == impact) {
 		// this was in ~Explosion_effect before
 		const Game_object_shared exp_obj = explode.lock();
 		if (exp_obj && !exp_obj->is_pos_invalid()) {
@@ -565,7 +588,18 @@ void Explosion_effect::handle_event(
 			}
 		}
 	}
-	Sprites_effect::handle_event(curtime, udata);
+	// Linger on the burst we are about to paint, after damage is applied.
+	// Borrow time from the next two frames of this animation only.
+	int delay = gwin->get_std_delay();
+	if (impact + 3 < frames) {
+		const int half_hold = std::min(15, delay / 10);
+		if (frnum == impact) {
+			delay += 2 * half_hold;
+		} else if (frnum == impact + 1 || frnum == impact + 2) {
+			delay -= half_hold;
+		}
+	}
+	advance_frame(curtime, udata, delay);
 }
 
 /**
@@ -620,6 +654,9 @@ void Projectile_effect::init(
 	path = new Zombie();    // Create simple pathfinder.
 	// Find path.  Should never fail.
 	const bool explodes = (winfo && winfo->explodes()) || (ainfo && ainfo->explodes());
+	// Traps, returning weapons and magical effects keep their own targeting rules.
+	physical_shot = att_obj && tgt_obj && att_obj->as_actor() && tgt_obj->as_actor() && !return_path
+					&& Combat_range::physical_missile(winfo, ainfo);
 	if (explodes && ainfo && ainfo->is_homing()) {
 		path->NewPath(pos, pos, nullptr);    // A bit of a hack, I know...
 	} else {
@@ -627,7 +664,7 @@ void Projectile_effect::init(
 		if (att_obj) {
 			// Getprojectile  out of shooter's volume.
 			const Block vol = att_obj->get_block();
-			Tile_coord  t;
+			Tile_coord  t   = pos;
 			bool        done;
 			while (path->GetNextStep(t, done)) {
 				if (!vol.has_world_point(t.tx, t.ty, t.tz)) {
@@ -639,6 +676,14 @@ void Projectile_effect::init(
 	}
 	const int sprite_shape = sprite.get_shapenum();
 	set_sprite_shape(sprite_shape);
+	// Dragon breath still travels and hits exactly like the original missile.
+	if (weapon == 857 && att_obj && speed > 0) {
+		const int travel_ms = (path->get_num_steps() / speed) * (gwin->get_std_delay() / 2);
+		if (Game_render::note_dragon_breath(att_obj.get(), dst, travel_ms)) {
+			skip_render = true;
+			Relit_sounds::dragon_jet(att_obj->as_actor());
+		}
+	}
 	// Start after a slight delay.
 	gwin->get_tqueue()->add(Game::get_ticks(), this, gwin->get_std_delay() / 2);
 }
@@ -776,6 +821,10 @@ void Projectile_effect::handle_event(
 		uintptr       udata) {
 	const int delay = gwin->get_std_delay() / 2;
 	add_dirty();    // Force repaint of old pos.
+	if (impact_frame) {
+		auto ownHandle = eman->remove_effect(this);
+		return;
+	}
 	const Weapon_info* winf = ShapeID::get_info(weapon).get_weapon_info();
 	if (winf && winf->get_rotation_speed()) {
 		// The missile rotates (such as axes/boomerangs)
@@ -785,14 +834,33 @@ void Projectile_effect::handle_event(
 	bool                     path_finished = false;
 	const Game_object_shared att_obj       = attacker.lock();
 	Game_object_shared       tgt_obj       = target.lock();
-	for (int i = 0; i < speed; i++) {
-		// This speeds up the missile.
-		path_finished = !path->GetNextStep(pos) ||    // Get next spot.
-													  // If missile egg, detect target.
-						(!tgt_obj && !no_blocking && (tgt_obj = Find_target(gwin, pos)) != nullptr);
-		if (path_finished) {
-			target = Game_object_weak(tgt_obj);
-			break;
+	if (physical_shot) {
+		// init() already advanced pos out of the shooter. Check every
+		// occupied tile, including that first one, even at missile speed.
+		// A new blocker stops the shot without becoming its target.
+		const bool live   = tgt_obj && tgt_obj->get_map() == gmap && !tgt_obj->as_actor()->is_dead();
+		const auto volume = live ? tgt_obj->get_block() : Block(0, 0, 0, 0, 0, 0);
+		for (int i = 0; i < speed; ++i) {
+			if (live && volume.has_world_point(pos.tx, pos.ty, pos.tz)) {
+				path_finished = true;
+				break;
+			}
+			if (gmap->is_tile_occupied(pos) || !path->GetNextStep(pos)) {
+				tgt_obj.reset();
+				path_finished = true;
+				break;
+			}
+		}
+	} else {
+		for (int i = 0; i < speed; i++) {
+			// This speeds up the missile.
+			path_finished = !path->GetNextStep(pos) ||    // Get next spot.
+														  // If missile egg, detect target.
+							(!tgt_obj && !no_blocking && (tgt_obj = Find_target(gwin, pos)) != nullptr);
+			if (path_finished) {
+				target = Game_object_weak(tgt_obj);
+				break;
+			}
 		}
 	}
 	const Ammo_info* ainf = ShapeID::get_info(projectile_shape).get_ammo_info();
@@ -825,13 +893,13 @@ void Projectile_effect::handle_event(
 			// Not teleported away ?
 			const bool returns = (winf && winf->returns()) || (ainf && ainf->returns());
 			bool       hit     = false;
-			if (tgt_obj && att_obj != tgt_obj &&
-				// Aims for center tile, so check center tile.
-				tgt_obj->get_center_tile().distance(pos) < 3) {
+			// A physical shot has already intersected the live target volume.
+			if (tgt_obj && att_obj != tgt_obj && (physical_shot || tgt_obj->get_center_tile().distance(pos) < 3)) {
 				hit = autohit || tgt_obj->try_to_hit(att_obj.get(), attval);
 				if (hit) {
-					tgt_obj->play_hit_sfx(weapon, true);
-					tgt_obj->attacked(att_obj.get(), weapon, projectile_shape, false);
+					tgt_obj->weapon_impact(att_obj.get(), weapon, projectile_shape, true);
+				} else if (physical_shot) {
+					Tactical::dodged(tgt_obj->as_actor(), att_obj.get());
 				}
 			} else {
 				// Hack warning: this exists solely to make Mind Blast (SI)
@@ -874,6 +942,15 @@ void Projectile_effect::handle_event(
 			}
 		}
 		add_dirty();
+		// Fire/Cold Blast and Death Bolt/Mind Blast have no separate
+		// explosion. A short flight can end before the first paint. Keep
+		// its contact image for one missile tick without delaying the hit.
+		if (!skip_render && !explodes && !return_path && att_obj && att_obj->as_actor()
+			&& (GAME_BG || GAME_SI) && Game::get_modtitle().empty() && (weapon == 856 || weapon == 527)) {
+			impact_frame = true;
+			gwin->get_tqueue()->add(curtime + delay, this, udata);
+			return;
+		}
 		skip_render    = true;
 		auto ownHandle = eman->remove_effect(this);
 		return;
@@ -1349,7 +1426,7 @@ public:
 	virtual ~Particledrop() = default;
 
 	// (scrollx, scrolly: the view's top left, world pixels.)
-	void move(Particle& drop, int scrollx, int scrolly, int w, int h) {
+	void move(Particle& drop, int scrollx, int scrolly, int w, int h, bool restore) {
 		const int    frame    = drop.get_framenum();
 		const uint32 ascrollx = static_cast<uint32>(scrollx);
 		const uint32 ascrolly = static_cast<uint32>(scrolly);
@@ -1358,7 +1435,7 @@ public:
 		const int    x        = ax - ascrollx;
 		const int    y        = ay - ascrolly;
 		// Still on screen?  Restore pix.
-		if (frame >= 0 && x >= 0 && y >= 0 && x < w && y < h) {
+		if (restore && frame >= 0 && x >= 0 && y >= 0 && x < w && y < h) {
 			Game_window* gwin = Game_window::get_instance();
 			gwin->add_dirty(gwin->clip_to_paint(gwin->get_shape_rect(drop.get_shape(), x, y).enlarge(c_tilesize / 2)));
 		}
@@ -1441,6 +1518,12 @@ protected:
 	Functor  do_drop;        // Controls how drops move.
 	int      weatherType;    // check weather type to show sparkle indoors
 
+	bool drawn_by_lighting() const {
+		// Magic sparkles still use sprites. The same sprites used to
+		// suggest fog are replaced by the HD weather pass.
+		return gwin->shows_hd_weather() && (!std::is_same_v<Functor, Sparkle> || weatherType != 3);
+	}
+
 	void change_ndrops(unsigned long curtime) {
 		if (!gradual) {
 			return;
@@ -1485,9 +1568,11 @@ public:
 			// Get transform table.
 			const int scrollx = gwin->get_view_px();
 			const int scrolly = gwin->get_view_py();
-			// Move drops.
+			// Keep the particle state and random sequence in sync when
+			// changing modes. Only restore pixels we actually painted.
+			const bool restore = !drawn_by_lighting();
 			for (int i = 0; i < num_drops; i++) {
-				do_drop.move(drops[i], scrollx, scrolly, w, h);
+				do_drop.move(drops[i], scrollx, scrolly, w, h, restore);
 			}
 			gwin->set_painted();
 		}
@@ -1514,12 +1599,7 @@ public:
 		if (gwin->is_main_actor_inside() && weatherType != 3) {
 			return;    // Inside.
 		}
-		float amount;
-		if ((precipitation(amount) != 0 || (std::is_same_v<Functor, Sparkle> && weatherType != 3))
-			&& gwin->shows_hd_weather()) {
-			// The lighting draws rain, snow and fog itself.  (The sparkles
-			// Exult adds to fog would look like stray snow; magic sparkles,
-			// type 3, stay.)
+		if (drawn_by_lighting()) {
 			return;
 		}
 		// Get transform table.
@@ -1528,8 +1608,22 @@ public:
 		Image_window8* win      = gwin->get_win();
 		const int      w        = win->get_game_width();
 		const int      h        = win->get_game_height();
+		// Ambrosia and generator sparkles paint straight into the world,
+		// outside the normal spell layer. Keep each star at one height
+		// for its whole animation, including while the camera scrolls.
+		auto* world = win->get_ib8();
+		const bool stars = weatherType == 3 && std::is_same_v<Functor, Sparkle> && world->get_gbuffer();
+		const auto saved = world->get_gstamp();
+		const int floor = stars && gwin->get_main_actor() ? 4 * gwin->get_main_actor()->get_lift() : 0;
 		for (int i = 0; i < num_drops; i++) {
+			if (stars) {
+				const int z = floor + 7 + (i * 17) % 35;
+				world->set_gstamp(Gbuf_stamp::constant(Gbuf::pack(z, z, Gbuf::Unlit, 0)));
+			}
 			do_drop.paint(drops[i], scrollx, scrolly, w, h);
+		}
+		if (stars) {
+			world->set_gstamp(saved);
 		}
 		gwin->set_painted();
 	}
@@ -1577,7 +1671,8 @@ void Lightning_effect::handle_event(
 		}
 		active   = true;
 		flashing = true;
-		gwin->get_pal()->set(PALETTE_LIGHTNING);
+		gwin->get_pal()->set(PALETTE_LIGHTNING, -1, false);
+		gwin->set_painted();
 		delay = (1 + r % 2) * 25;
 	}
 	gwin->get_tqueue()->add(curtime + delay, this, udata);
@@ -1792,7 +1887,9 @@ inline void Cloud::next(
 	const long   scrollx = gwin->get_view_px();
 	const long   scrolly = gwin->get_view_py();
 	Shape_frame* shape   = cloud.get_shape();
-	gwin->add_dirty(gwin->clip_to_paint(gwin->get_shape_rect(shape, wx - scrollx, wy - scrolly).enlarge(c_tilesize / 2)));
+	if (!gwin->shows_hd_weather()) {
+		gwin->add_dirty(gwin->clip_to_paint(gwin->get_shape_rect(shape, wx - scrollx, wy - scrolly).enlarge(c_tilesize / 2)));
+	}
 	if (count <= 0) {    // Time to restart?
 		// Set start time randomly.
 		start_time = curtime + 2000 * randcnt + rand() % 2000;
@@ -1810,7 +1907,9 @@ inline void Cloud::next(
 		wy += deltay;
 		count--;
 	}
-	gwin->add_dirty(gwin->clip_to_paint(gwin->get_shape_rect(shape, wx - scrollx, wy - scrolly).enlarge(c_tilesize / 2)));
+	if (!gwin->shows_hd_weather()) {
+		gwin->add_dirty(gwin->clip_to_paint(gwin->get_shape_rect(shape, wx - scrollx, wy - scrolly).enlarge(c_tilesize / 2)));
+	}
 }
 
 /**
@@ -1922,7 +2021,7 @@ void Earthquake::handle_event(
 		uintptr       udata) {
 	static int eqsoundonce;
 
-	if (eqsoundonce != 1) {
+	if (play_sound && eqsoundonce != 1) {
 		eqsoundonce = 1;
 		// Play earthquake SFX once
 		Audio::get_ptr()->play_sound_effect(Audio::game_sfx(60));
@@ -1930,35 +2029,28 @@ void Earthquake::handle_event(
 
 	Game_window*  gwin = Game_window::get_instance();
 	Image_window* win  = gwin->get_win();
-	int           w    = win->get_game_width();
-	int           h    = win->get_game_height();
-	int           sx   = 0;
-	int           sy   = 0;
-	int           dx   = rand() % 9 - 4;
-	int           dy   = rand() % 9 - 4;
-	if (dx > 0) {
-		w -= dx;
+	const int dx = rand() % 9 - 4;
+	const int dy = rand() % 9 - 4;
+	if (win->get_paint_margin()) {
+		win->queue_quake(dx, dy);
+		gwin->set_painted();
 	} else {
-		w += dx;
-		sx -= dx;
-		dx = 0;
+		// Classic rendering has no painted margin to shift into view.
+		const int w = win->get_game_width() - std::abs(dx);
+		const int h = win->get_game_height() - std::abs(dy);
+		const int sx = std::max(0, -dx), sy = std::max(0, -dy);
+		const int tx = std::max(0, dx), ty = std::max(0, dy);
+		win->copy(sx, sy, w, h, tx, ty);
+		gwin->set_painted();
+		gwin->show();
+		win->copy(tx, ty, w, h, sx, sy);
 	}
-	if (dy > 0) {
-		h -= dy;
-	} else {
-		h += dy;
-		sy -= dy;
-		dy = 0;
-	}
-	win->copy(sx, sy, w, h, dx, dy);
-	gwin->set_painted();
-	gwin->show();
-	// Shake back.
-	win->copy(dx, dy, w, h, sx, sy);
 	if (++i < len) {    // More to do?  Put back in queue.
 		gwin->get_tqueue()->add(curtime + 100, this, udata);
 	} else {
-		eqsoundonce = 0;
+		if (play_sound) {
+			eqsoundonce = 0;
+		}
 		delete this;
 	}
 }

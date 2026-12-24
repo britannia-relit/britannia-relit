@@ -51,6 +51,7 @@
 #include "scene_layer.h"
 #include "shapeid.h"
 #include "shapes/miscinf.h"
+#include "worldeditor.h"
 
 #include <unistd.h>
 
@@ -634,6 +635,7 @@ const char* Game::relit_credits() {
 }
 
 bool Game::show_menu(bool skip) {
+	const bool worlds = World_editor::prepare_campaign(GAME_BG && Game::get_modtitle().empty() && !is_editing());
 	// Brand-new game in development?
 	if (skip || (is_editing() && !U7exists(MAINSHP_FLX))) {
 		const bool first = !U7exists(IDENTITY);
@@ -740,9 +742,9 @@ bool Game::show_menu(bool skip) {
 					choices.push_back({i, f1, f0});
 				}
 			}
-			// All seven items reach the picture's bottom edge: lift them
-			// clear of the notice.
-			int height = 0;
+			// Keep the entire list clear of the notice, including unlocked entries.
+			const bool builder = worlds && !mod_active && notice_font;
+			int        height  = builder ? notice_lh + 3 : 0;
 			for (const Choice& c : choices) {
 				height += c.on->get_ybelow() + 3;
 			}
@@ -752,6 +754,13 @@ bool Game::show_menu(bool skip) {
 				entry->set_id(c.id);
 				menu->add_entry(entry);
 				offset += c.on->get_ybelow() + 3;
+				if (builder && c.id == 2) {
+					auto  hot   = fontManager.get_font("HOT_FONT");
+					auto* build = new MenuTextEntry(hot ? hot : notice_font, notice_font, "World Builder", centerx, menuy + offset);
+					build->set_id(7);
+					menu->add_entry(build);
+					offset += notice_lh + 3;
+				}
 			}
 			menu->set_selection(2);
 		}
@@ -867,6 +876,12 @@ bool Game::show_menu(bool skip) {
 				break;
 			} else {
 				end_game(true, false);
+			}
+			break;
+		case 7:    // World Builder
+			menu_scene.reset();
+			if (World_editor::start_project()) {
+				exitmenu = play = true;
 			}
 			break;
 		case 6:    // Return to Menu

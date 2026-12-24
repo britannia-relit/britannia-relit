@@ -106,6 +106,8 @@ public:
 			const Game_object* actor, int kind, const Game_object* from = nullptr, bool heavy = false, int delay_ms = 0);
 	// An explosion scorched the ground round tile 't' ('radius' in tiles).
 	static void note_scorch(const Tile_coord& t, float radius);
+	// True if the lighting renderer takes over drawing this breath projectile.
+	static bool note_dragon_breath(Game_object* source, const Tile_coord& dst, int travel_ms);
 
 	bool is_window_lit(const Game_object* obj) const {
 		return lit_windows.count(obj) != 0;

@@ -4,18 +4,16 @@ AM_CPPFLAGS = -I$(top_srcdir) -I$(top_srcdir)/files -I$(top_srcdir)/headers \
 	$(DEBUG_LEVEL) $(OPT_LEVEL) $(WARNINGS) $(CPPFLAGS) -DHAVE_CONFIG_H
 
 if GIMP3_PLUGIN
-GIMP_PLUGIN_SRC = u7shp
+u7shp_SOURCES = u7shp.cc
 GIMP_PLUGINS = u7shp
 else
 if GIMP2_PLUGIN
-GIMP_PLUGIN_SRC = u7shp-old
+u7shp_SOURCES = u7shp-old.cc
 GIMP_PLUGINS = u7shp
 else
 GIMP_PLUGINS =
 endif
 endif
-
-u7shp_SOURCES = $(GIMP_PLUGIN_SRC).cc
 
 u7shp_LDADD = \
 	$(top_builddir)/imagewin/libimagewin.la	\

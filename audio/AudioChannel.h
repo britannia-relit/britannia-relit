@@ -20,7 +20,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifndef AUDIOCHANNEL_H_INCLUDED
 #define AUDIOCHANNEL_H_INCLUDED
 
+#include "AudioMixer.h"
 #include "AudioSample.h"
+
+#include <algorithm>
 
 namespace Pentagram {
 
@@ -52,6 +55,8 @@ namespace Pentagram {
 		int    priority    = 0;         // anything.
 		bool   paused      = false;     // true/false
 
+		SoundGroup group = SoundGroup::normal;
+		int mix_gain = 256;
 		sint32 instance_id = -1;    // Unique id for this channel
 
 	public:
@@ -74,8 +79,17 @@ namespace Pentagram {
 
 		void playSample(
 				AudioSample* sample, int loop, int priority, bool paused, uint32 pitch_shift, int lvol, int rvol,
-				sint32 instance_id);
-		void resampleAndMix(sint16* stream, uint32 bytes);
+				sint32 instance_id, SoundGroup group);
+
+		SoundGroup getGroup() const {
+			return group;
+		}
+
+		int proximity() const {
+			return 256 - std::clamp(distance, 0, 256);
+		}
+
+		void resampleAndMix(sint16* stream, uint32 bytes, int gain);
 
 		bool isPlaying() const {
 			return sample != nullptr;

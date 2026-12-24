@@ -40,6 +40,7 @@
 #include "tqueue.h"
 #include "ucsched.h"
 #include "useval.h"
+#include "utils.h"
 #include "voiceover.h"
 
 using std::size_t;
@@ -143,6 +144,11 @@ public:
 
 Conversation::~Conversation() {
 	end_gesture_wait();
+	for (const auto& portrait : portraits) {
+		if (portrait.layer >= 0) {
+			gwin->destroy_layer(portrait.layer);
+		}
+	}
 	if (conv_layer >= 0) {
 		gwin->destroy_layer(conv_layer);
 		conv_layer = -1;
@@ -237,6 +243,7 @@ void Conversation::init_faces() {
 	last_face_shown = -1;
 	choices_active  = false;
 	Voice_over::get().conversation_ended();
+	hide_portraits();
 	if (conv_layer >= 0) {    // Hide any leftover faces/text.
 		gwin->layer_set_visible(conv_layer, false);
 		gwin->layer_set_dirty(conv_layer);
@@ -314,6 +321,59 @@ void Conversation::position_conv_layer(int layer) {
 	SDL_FRect fr;
 	gwin->get_win()->compute_ui_layer_dest(conv_width, conv_height, fr, Image_window::UiLayerConversations);
 	gwin->layer_set_dest(layer, static_cast<int>(fr.x), static_cast<int>(fr.y), static_cast<int>(fr.w), static_cast<int>(fr.h));
+}
+
+void Conversation::hide_portraits() {
+	for (const auto& portrait : portraits) {
+		if (portrait.layer >= 0) {
+			gwin->layer_set_visible(portrait.layer, false);
+		}
+	}
+}
+
+// The VGA shape still defines the layout and hit boxes. A mod may supply a
+// larger, already framed PNG with the same proportions for the display layer.
+bool Conversation::paint_portrait(Portrait& portrait, const ShapeID& sid, int x, int y, int w, int h) {
+	if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > conv_width || y + h > conv_height) {
+		return false;    // Let the indexed renderer clip partially visible shapes.
+	}
+	auto* win = gwin->get_win();
+	if (portrait.shape != sid.get_shapenum() || portrait.frame != sid.get_framenum()) {
+		if (portrait.layer >= 0) {
+			gwin->destroy_layer(portrait.layer);
+		}
+		portrait = {sid.get_shapenum(), sid.get_framenum(), -1};
+		const string file = "<PATCH>/portraits/" + std::to_string(portrait.shape) + "-" + std::to_string(portrait.frame) + ".png";
+		if (!is_system_path_defined("<PATCH>") || !U7exists(file)) {
+			return false;
+		}
+		std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> src(
+				SDL_LoadPNG(get_system_path(file).c_str()), SDL_DestroySurface);
+		if (!src || src->w > 4096 || src->h > 4096 || src->w * h != src->h * w) {
+			return false;
+		}
+		const int layer = gwin->create_layer("portrait", src->w, src->h, conv_transparent, 0, 0);
+		if (layer < 0) {
+			return false;
+		}
+		uint32* pixels = win->layer_argb_buffer(layer);
+		if (!pixels || !SDL_ConvertPixels(src->w, src->h, src->format, src->pixels, src->pitch,
+										SDL_PIXELFORMAT_ARGB8888, pixels, src->w * 4)) {
+			gwin->destroy_layer(layer);
+			return false;
+		}
+		gwin->layer_set_ui_kind(layer, Image_window::UiLayerConversations);
+		gwin->layer_set_visible(layer, false);
+		portrait.layer = layer;
+	}
+	int left, top, right, bottom;
+	if (portrait.layer < 0 || !win->layer_to_screen(conv_layer, x, y, left, top)
+			|| !win->layer_to_screen(conv_layer, x + w, y + h, right, bottom)) {
+		return false;
+	}
+	gwin->layer_set_dest(portrait.layer, left, top, right - left, bottom - top);
+	gwin->layer_set_visible(portrait.layer, true);
+	return true;
 }
 
 /*
@@ -451,6 +511,7 @@ void Conversation::show_face(int shape, int frame, int slot, int voice, Actor* s
 
 	// Make sure mode is set right.
 	Palette* pal = gwin->get_pal();    // Watch for weirdness (lightning).
+	pal->end_flash_red();
 	if (pal->get_brightness() >= 300) {
 		pal->set(-1, 100);
 	}
@@ -624,6 +685,7 @@ void Conversation::end_gesture_wait() {
 void Conversation::change_face_frame(int frame, int slot) {
 	// Make sure mode is set right.
 	Palette* pal = gwin->get_pal();    // Watch for weirdness (lightning).
+	pal->end_flash_red();
 	if (pal->get_brightness() >= 300) {
 		pal->set(-1, 100);
 	}
@@ -709,6 +771,7 @@ void Conversation::remove_slot_face(int slot) {
 	if (num_faces > 0 || choices_active) {
 		repaint_conversation();
 	} else if (conv_layer >= 0) {
+		hide_portraits();
 		gwin->layer_set_visible(conv_layer, false);
 		gwin->layer_set_dirty(conv_layer);
 		if (conv_bg_layer >= 0) {
@@ -729,13 +792,16 @@ void Conversation::show_npc_message(const char* msg) {
 	string translated(msg);
 	translate_usecode_text(translated);
 	msg = translated.c_str();
+	// A line can also start on an existing portrait.
+	gwin->get_pal()->end_flash_red();
 	// Wait for any sprite effects to finish before showing text.
 	Effects_manager* eman = gwin->get_effects();
-	if (eman->has_active_sprites()) {
+	if (eman->can_wait_for_sprites()) {
 		// Pause the queue so only 'always' entries fire (no usecode).
 		gwin->get_tqueue()->pause(Game::get_ticks());
-		eman->set_sprites_always(true);
-		while (eman->has_active_sprites()) {
+		while (eman->can_wait_for_sprites()) {
+			// A finishing effect may have spawned another sprite.
+			eman->set_sprites_always(true);
 			Delay();
 			const uint32 ticks = Game::update_ticks();
 			gwin->get_tqueue()->activate(ticks);
@@ -744,6 +810,8 @@ void Conversation::show_npc_message(const char* msg) {
 		}
 		eman->set_sprites_always(false);
 		gwin->get_tqueue()->resume(Game::get_ticks());
+		// The Avatar may have taken damage during the wait itself.
+		gwin->get_pal()->end_flash_red();
 	}
 	// Make sure we don't write into a freed face_info slot.
 	if (last_face_shown < 0 || size_t(last_face_shown) >= face_info.size() || !face_info[last_face_shown]) {
@@ -936,7 +1004,9 @@ void Conversation::show_avatar_choices(int num_choices, char** choices) {
 				  5 * line_height);    // Try 5 lines.
 	tbox = tbox.intersect(sbox);
 	// Draw portrait.
-	sman->paint_shape(mbox.x + face->get_xleft(), mbox.y + face->get_yabove(), face);
+	if (!paint_portrait(portraits.back(), face_sid, mbox.x, mbox.y, face->get_width(), face->get_height())) {
+		sman->paint_shape(mbox.x + face->get_xleft(), mbox.y + face->get_yabove(), face);
+	}
 	delete[] conv_choices;    // Set up new list of choices.
 	conv_choices             = new TileRect[num_choices + 1];
 	const int      text_bg   = gwin->get_text_bg();
@@ -1073,10 +1143,12 @@ void Conversation::paint() {
  */
 
 void Conversation::paint_faces(bool text) {
+	hide_portraits();
 	if (!num_faces) {
 		return;
 	}
-	for (const Npc_face_info* finfo : face_info) {
+	for (size_t i = 0; i < face_info.size(); ++i) {
+		const Npc_face_info* finfo = face_info[i];
 		if (!finfo) {
 			continue;
 		}
@@ -1091,7 +1163,10 @@ void Conversation::paint_faces(bool text) {
 			// pixels keep their palette index and are turned into real
 			// texture alpha when the layer is uploaded, so Guardian/serpent
 			// faces blend correctly with the scene at a constant size.
-			sman->paint_shape(fx, fy, face, false);
+			if (!paint_portrait(portraits[i], finfo->shape, finfo->face_rect.x, finfo->face_rect.y,
+								face->get_width(), face->get_height())) {
+				sman->paint_shape(fx, fy, face, false);
+			}
 		}
 		if (text) {    // Show text too?
 			const TileRect& box = finfo->text_rect;

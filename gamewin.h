@@ -787,7 +787,7 @@ public:
 	static int get_guard_shape();
 	void       call_guards(Actor* witness = nullptr, bool theft = false);
 	void       stop_arresting();
-	void       attack_avatar(int create_guards = 0, int align = 0);
+	void       attack_avatar(int create_guards = 0, int align = 0, Actor* aggressor = nullptr);
 	bool       is_hostile_nearby() const;    // detects if hostiles are nearby for movement speed
 	bool       failed_copy_protection();
 	void       got_bad_feeling(int odds);
@@ -1091,6 +1091,25 @@ private:
 	bool                          smooth_walk_all = false;
 	Uint32                        frame_ticks = 0;    // Time the frame being painted shows.
 	int                           hover_bob   = 0;    // (get_hover_bob.)
+
+	struct Travel;
+	struct Creature_art;
+	std::vector<std::shared_ptr<Creature_art>> creature_art;
+
+	struct Animated_creature {
+		Game_object_weak        actor;
+		Uint32                  tick;
+		int                     frame;
+		int                     pose     = -1;
+		Uint32                  age      = 0;
+		bool                    settling = false;
+		TileRect                last_area{0, 0, 0, 0};
+		std::shared_ptr<Travel> travel{};
+	};
+
+	std::vector<Animated_creature> animated_creatures;
+	void                           update_creatures();
+
 	std::vector<Game_object_weak> walkers;            // Drawn between tiles.
 	// Where the camera actor was drawn (world pixels) last frame, and the
 	// set_scrolls count then (if the view's been set since, don't follow).
@@ -1146,6 +1165,11 @@ public:
 
 	// An actor has started a step: draw it moving between the tiles.
 	void add_walker(Actor* a);
+
+	// An optional render-time pose, independent of the actor frame.
+	bool         creature_motion(Actor* actor) const;
+	Shape_frame* creature_frame(Actor* actor);
+
 	// Once a frame, before painting: repaint where people walking are drawn,
 	// and move the view with the camera actor.
 	void update_smooth_walk(Uint32 now);
