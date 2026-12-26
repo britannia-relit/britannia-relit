@@ -1613,6 +1613,13 @@ Talk_schedule::Talk_schedule(Actor* n)
  */
 
 void Talk_schedule::now_what() {
+	// A spawned hostile without a conversation (e.g. a BG pirate) can
+	// otherwise ask to speak and stall when activation has nothing to run.
+	if (npc->get_schedule_type() == Schedule::talk && npc->is_tactical_monster()
+		&& !ucmachine->function_exists(npc->get_usecode())) {
+		npc->set_schedule_type(Schedule::combat);
+		return;    // The schedule change destroyed this object.
+	}
 	const int speed = gwin->get_std_delay();
 	// Switch to phase 3 if we are reasonable close
 	if (phase < 3 && npc->distance(gwin->get_main_actor()) < 6) {

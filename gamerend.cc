@@ -92,6 +92,8 @@ void Game_window::paint_map_at_tile(
 	win->set_clip(x, y, w, h);
 	render->paint_map(0, 0, get_width(), get_height());
 	win->clear_clip();
+	// The lighting runs after the scroll position has been restored.
+	remote_view = TileRect(toptx + x / c_tilesize, topty + y / c_tilesize, w / c_tilesize, h / c_tilesize);
 	scrolltx  = savescrolltx;
 	scrollty  = savescrollty;
 	skip_lift = saveskip;
@@ -508,7 +510,7 @@ static Gbuf_stamp Object_stamp(const Game_object* obj, int x, int y, bool on_lan
 	}
 	if (flat && info.is_water() && s.material != Gbuf::Swamp) {
 		s.material = Gbuf::Water;
-	} else if (flat && (s.material == Gbuf::Swamp || s.material == Gbuf::Snow)) {
+	} else if (flat && (patch || s.material == Gbuf::Swamp || s.material == Gbuf::Snow)) {
 		s.flags |= Gbuf::Ground;
 	} else if (!actor && (info.is_water() || obj->as_barge() || Game_window::get_instance()->get_render()->is_ship_part(obj))) {
 		s.flags |= Gbuf::Floating;    // A ship (they float).
@@ -6906,8 +6908,16 @@ void Game_window::update_lighting() {
 					Map_chunk* chunk = map->get_chunk(cx, cy);
 					int        r0    = 255;
 					int        r1    = 255;
-					// (Caves have their own ceiling.)
-					if (chunk && !(chunk->has_dungeon() && chunk->is_dungeon(ix, iy))) {
+					if (chunk && chunk->has_dungeon() && chunk->is_dungeon(ix, iy)) {
+						// From an adjoining house we see under the hill.
+						// Outdoors the exposed rock still receives rain.
+						if (inside_now && !in_dungeon) {
+							const int hidden = chunk->get_lowest_blocked(skip_lift, ix, iy);
+							if (hidden >= 0) {
+								r0 = r1 = hidden;
+							}
+						}
+					} else if (chunk) {
 						r0 = std::min(chunk->is_roof(ix, iy, 0), 255);
 						// (The roof over the Avatar's own floor: asked for only
 						// while it's inside, upstairs, where the floor it stands
@@ -6917,6 +6927,23 @@ void Game_window::update_lighting() {
 						// from the rain, and dried and wetted again as the Avatar
 						// went up.)
 						r1 = lift > 0 && inside_now ? std::min(chunk->is_roof(ix, iy, lift), 255) : r0;
+						// In a tall hall the first obstruction can be a visible
+						// upper floor or the body of a wall. The hidden roof
+						// shelters both, including the wall tops upstairs.
+						if (inside_now && r0 < skip_lift) {
+							const int hidden = chunk->get_lowest_blocked(skip_lift, ix, iy);
+							if (hidden >= 0) {
+								r0 = hidden;
+								if (r1 < skip_lift) {
+									r1 = hidden;
+								}
+							} else if (const int above = chunk->is_roof(ix, iy, r0); above < 255) {
+								r0 = above;
+								if (lift == 0) {
+									r1 = above;
+								}
+							}
+						}
 						// (A mountain's slope is no roof over its own ground:
 						// the game's test finds its body, four lifts up.  With
 						// the range's top hidden, the Avatar in a cave's mouth,
@@ -6933,14 +6960,13 @@ void Game_window::update_lighting() {
 								r1              = r1 < top ? above : r1;
 							}
 						}
-						// (Over raised land, the roof's raised with what it's on:
-						// lifts above the land there, as what's drawn is.)
-						if (Terrain& terrain = Terrain::get(); terrain.active() && (r0 != 255 || r1 != 255)) {
-							const int up = int(std::lround(
-									terrain.at_px((float(tx) + 0.5f) * c_tilesize, (float(ty) + 0.5f) * c_tilesize) / 4.0f));
-							r0 = r0 == 255 ? r0 : std::min(r0 + up, 254);
-							r1 = r1 == 255 ? r1 : std::min(r1 + up, 63);
-						}
+					}
+					// Roofs and hidden rock rise with the land below them.
+					if (Terrain& terrain = Terrain::get(); terrain.active() && (r0 != 255 || r1 != 255)) {
+						const int up = int(std::lround(
+								terrain.at_px((float(tx) + 0.5f) * c_tilesize, (float(ty) + 0.5f) * c_tilesize) / 4.0f));
+						r0 = r0 == 255 ? r0 : std::min(r0 + up, 254);
+						r1 = r1 == 255 ? r1 : std::min(r1 + up, 63);
 					}
 					if (cy * c_num_chunks + cx != sol_key) {
 						sol_key = cy * c_num_chunks + cx;
@@ -6964,8 +6990,9 @@ void Game_window::update_lighting() {
 		int dy = oy - frame.roof_ty;
 		dx     = (dx + c_num_tiles + c_num_tiles / 2) % c_num_tiles - c_num_tiles / 2;
 		dy     = (dy + c_num_tiles + c_num_tiles / 2) % c_num_tiles - c_num_tiles / 2;
-		if (frame.roof_map.empty() || frame.leaf_map.size() != size_t(W * H) || lift != frame.avatar_lift || inside_now != frame.inside || std::abs(dx) >= W / 2 || std::abs(dy) >= H / 2
-			|| newly_read) {
+		if (frame.roof_map.empty() || frame.leaf_map.size() != size_t(W * H)
+			|| lift != frame.avatar_lift || inside_now != frame.inside || skip_lift != frame.roof_skip
+			|| (in_dungeon != 0) != frame.dungeon || std::abs(dx) >= W / 2 || std::abs(dy) >= H / 2 || newly_read) {
 			frame.roof_map.assign(size_t(B * W * H), 255);
 			frame.leaf_map.assign(size_t(W * H), 0);
 			frame.woodland.resize(size_t(W * H));
@@ -7012,6 +7039,7 @@ void Game_window::update_lighting() {
 		frame.roof_tx     = ox;
 		frame.roof_ty     = oy;
 		frame.avatar_lift = lift;
+		frame.roof_skip   = skip_lift;
 		// (Its floor, as the lighting sees heights: over the land.)
 		frame.avatar_floor = lift
 							 + (Terrain::get().active() ? int(std::lround(Terrain::get().under_object(main_actor) / 4.0f)) : 0);
@@ -7168,20 +7196,28 @@ void Game_window::update_lighting() {
 			}
 		}
 	}
-	// The starry void: are there stars (the void's frames 0-3) in view?
+	// Sample the camera's view, including remote crystal-ball views.
+	// A few stars at the edge can light the nebula without stopping rain.
 	{
-		int       stars = 0;
-		const int cx0   = scrolltx / c_tiles_per_chunk;
-		const int cy0   = scrollty / c_tiles_per_chunk;
-		for (int j = 0; j <= get_height() / c_chunksize + 1 && !in_dungeon; j++) {
-			for (int i = 0; i <= get_width() / c_chunksize + 1; i++) {
-				Map_chunk* chunk = map->get_chunk((cx0 + i) % c_num_chunks, (cy0 + j) % c_num_chunks);
-				for (int t = 0; t < c_tiles_per_chunk * c_tiles_per_chunk; t += 3) {
-					const ShapeID f = chunk->get_flat(t % c_tiles_per_chunk, t / c_tiles_per_chunk);
-					stars += f.get_shapenum() == 48 && f.get_framenum() < 4;
+		auto&          table = Hd_object_table::get();
+		const TileRect view  = remote_view.w ? remote_view : get_win_tile_rect();
+		int stars = 0, voids = 0, samples = 0;
+		for (int y = 0; (!in_dungeon || remote_view.w) && y < view.h; y += 2) {
+			const int ty = (view.y + y + c_num_tiles) % c_num_tiles;
+			for (int x = 0; x < view.w; x += 2) {
+				const int tx = (view.x + x + c_num_tiles) % c_num_tiles;
+				Map_chunk* chunk = map->get_chunk(tx / c_tiles_per_chunk, ty / c_tiles_per_chunk);
+				const ShapeID f = chunk->get_flat(tx % c_tiles_per_chunk, ty % c_tiles_per_chunk);
+				++samples;
+				if (table.material(f.get_shapenum(), f.get_framenum()) == Gbuf::Void) {
+					++voids;
+					// Shape 48 has stars in frames 0-3. On the SI floor
+					// only frame 30 of the void frames is plain black.
+					stars += f.get_shapenum() == 48 ? f.get_framenum() < 4 : f.get_framenum() != 30;
 				}
 			}
 		}
+		frame.void_view = voids * 2 > samples;
 		frame.ether += (std::min(stars / 12.0f, 1.0f) - frame.ether) * 0.1f;
 	}
 	frame.dungeon     = in_dungeon != 0;
@@ -7481,6 +7517,7 @@ void Game_window::paint(
 	}
 	if (main_actor) {
 		Tree_layer::get().begin_pass(this, gx, gy, gw, gh);
+		remote_view.w = 0;
 		light_sources = render->paint_map(gx, gy, gw, gh);
 		paint_wildlife();
 		Tree_layer::get().end_pass(this);

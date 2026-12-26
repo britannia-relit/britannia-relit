@@ -1360,8 +1360,8 @@ void main() {
 		float retention = smoothstep(0.35, 0.65, noise(Pw.xy * 0.06));
 		wet *= mix(0.45, 1.0, retention);
 		soaked *= mix(0.78, 1.0, retention);
-		bool street = material == MAT_SOLID || material == MAT_POLISHED || material == MAT_TRACK;
-		if (zl < 3.0 && street && fx_wet() && (env.x > 0.5 || (rain_wet > 0.0 && on_land))) {
+		bool cave = env.x > 0.5;
+		if (on_land && pool_floor(material, cave) && fx_wet() && (cave || rain_wet > 0.0)) {
 			// The dark wet joints last longer than the film on the tops.
 			if (env.x < 0.5) {
 				wet = ground_wetness(Pw.xy);
@@ -1373,7 +1373,7 @@ void main() {
 				wet = max(wet, 0.7 * smoothstep(-0.3, 0.0, level));
 			}
 			float stone = stone_height(texel);
-			puddle = puddle_water(env.x > 0.5 ? stone : street_stone(stone), level);
+			puddle = cave ? cave_water(stone, level) : puddle_water(street_stone(stone), level);
 			// Shallow water softens the relief without erasing the paving
 			// visible underneath it.
 			N           = normalize(mix(N, vec3(0.0, 0.0, 1.0), puddle * (env.x > 0.5 ? 0.65 : 0.43)));

@@ -31,6 +31,7 @@
 
 #include "Audio.h"
 #include "AudioMixer.h"
+#include "CombatOrder_gump.h"
 #include "Configuration.h"
 #include "Face_stats.h"
 #include "Gump_button.h"
@@ -1904,18 +1905,17 @@ static void Handle_event(SDL_Event& event) {
 		int gy;
 		gwin->get_win()->screen_to_game(event.button.x, event.button.y, gwin->get_fastmouse(), x, y);
 		if (event.button.button == 1) {
-			Gump_button* button;
-			bool         closing_parent_gump = false;
-			if ((gump = gump_man->find_gump(x, y, false)) != nullptr) {
+			// Include the persistent command panel during a tactical pause.
+			// Companions can take orders and resume combat while the Avatar
+			// is unconscious. Keep world drags locked.
+			bool allowed_button = false;
+			if ((gump = gump_man->find_gump(x, y, Tactical::paused())) != nullptr) {
 				gump_man->map_game_to_gump(gump, x, y, gx, gy);
-				button              = gump->on_button(gx, gy);
-				closing_parent_gump = button != nullptr && button->is_checkmark();
+				if (Gump_button* button = gump->on_button(gx, gy)) {
+					allowed_button = button->is_checkmark() || dynamic_cast<CombatOrder_gump*>(gump);
+				}
 			}
-			// Allow dragging only either if the avatar can act or if map edit
-			// or hackmove is on.
-			if (avatar_can_act || cheat.in_hack_mover() || closing_parent_gump) {    // also allow closing
-																					 // parent gump when
-																					 // clicking on checkmark
+			if (avatar_can_act || cheat.in_hack_mover() || allowed_button) {
 #ifdef USE_EXULTSTUDIO
 				if (cheat.in_map_editor()) {
 					// Paint if shift-click.

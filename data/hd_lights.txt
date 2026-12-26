@@ -824,8 +824,20 @@ material 12:0 water
 # Palms (the tree's last three frames): their shadows fall whole.
 solid_shade  453  6,7,8
 
-# The ether: the starry void.
+# The ether and the star field around the planets seen in a crystal ball.
 material 48 void
+material 63:16 void
+material 63:17 void
+material 63:18 void
+material 63:19 void
+material 63:28 void
+material 63:29 void
+material 63:30 void
+material 63:31 void
+
+# Flat pieces of cave ground and the rocky edges of chasms. Mist and
+# pools continue across the seams between these and terrain tiles.
+patch    194 840 843 844
 
 # Caves' rock walls: grey cavern rock and brown earth walls.  (Not the
 # earth walls' smooth, dressed frames.)

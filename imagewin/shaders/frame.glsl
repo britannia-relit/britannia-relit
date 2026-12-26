@@ -1311,11 +1311,24 @@ float cave_pool_level(vec2 p) {
 				continue;
 			}
 			float r = 8.0 + 10.0 * hash11(seed * 311.0);
-			float d = length((p - site) * vec2(1.0, 1.3)) + 3.5 * (noise(p * 0.21 + seed * 40.0) - 0.5);
-			level   = max(level, mix(0.16, -0.45, smoothstep(0.35 * r, r, d)));
+			vec2 warp = vec2(noise(p * 0.11), noise(p * 0.11 + 37.0)) - 0.5;
+			float d = length((p - site) * vec2(1.0, 1.3) + warp * 7.0);
+			// A shallow depression, broken up by the stones even near the drip.
+			float lip = 0.12 * (noise(p * 0.21 + seed * 40.0) - 0.5);
+			level = max(level, 0.12 + lip - 0.57 * smoothstep(0.1 * r, r, d));
 		}
 	}
 	return level;
+}
+
+// Both the wet stone and its reflection must stop at the same waterline.
+// Caves mix packed dirt with stone and placed pieces of the floor.
+bool pool_floor(int mat, bool cave) {
+	return mat == MAT_SOLID || mat == MAT_POLISHED || mat == MAT_TRACK || (cave && mat == MAT_SAND);
+}
+
+float cave_water(float stone, float level) {
+	return smoothstep(-0.09, 0.095, level - 0.6 * stone);
 }
 
 #ifdef HAS_ROOFS

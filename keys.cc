@@ -126,7 +126,7 @@ const struct Action {
 		{             "USEFOOD",            ActionUseFood,           nullptr, 0x812,  Action::normal_keys,         NONE, false, false, false, false},
 		{        "CALL_USECODE",        ActionCallUsecode,           nullptr, 0x813,    Action::dont_show,         NONE, false, false, false, false},
 		{       "TOGGLE_COMBAT",             ActionCombat,           nullptr, 0x814,  Action::normal_keys,         NONE, false, false,  true, false},
-		{        "PAUSE_COMBAT",        ActionCombatPause,           nullptr, 0x815,  Action::normal_keys,         NONE, false, false,  true, false},
+		{        "PAUSE_COMBAT",        ActionCombatPause,           nullptr, 0x815,  Action::normal_keys,         NONE, false,  true,  true, false},
 		{         "SLOW_MOTION",         ActionSlowMotion,           nullptr, 0x859,  Action::normal_keys,         NONE, false, false,  true, false},
 		{         "TARGET_MODE",             ActionTarget,           nullptr, 0x816,  Action::normal_keys,         NONE, false, false,  true, false},
 		{           "INVENTORY",          ActionInventory,           nullptr, 0x817,  Action::normal_keys,         NONE, false, false,  true, false},

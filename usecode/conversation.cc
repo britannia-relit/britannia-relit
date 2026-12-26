@@ -43,6 +43,8 @@
 #include "utils.h"
 #include "voiceover.h"
 
+#include <algorithm>
+
 using std::size_t;
 using std::string;
 
@@ -271,33 +273,46 @@ TileRect Conversation::get_conv_rect() const {
 int Conversation::get_conv_layer() {
 	if (conv_layer < 0) {
 		conv_layer = gwin->create_layer("conv", conv_width, conv_height, conv_transparent, 0, 0);
-		if (conv_layer >= 0) {
-			gwin->layer_set_ui_kind(conv_layer, Image_window::UiLayerConversations);
-			// Let the layer render translucent (Guardian/serpent) pixels with
-			// real texture alpha. The original engine applied this
-			// translucency twice for large faces - a full-screen tint plus the
-			// face drawn on top - so the face body appeared stronger. There
-			// is no full-screen tint here; drawing once looks too transparent
-			// but the full double application looks too strong, so use the
-			// midpoint between them.
-			const uint32* base = sman->get_translucency_argb();
-			if (base) {
-				uint32 boosted[256];
-				for (int i = 0; i < 256; i++) {
-					const uint32 argb = base[i];
-					if (argb == 0) {
-						boosted[i] = 0;
-						continue;
-					}
-					const uint32 a = (argb >> 24) & 0xff;
-					// a2 = opacity if the slot were applied twice.
-					const uint32 a2 = 255 - ((255 - a) * (255 - a)) / 255;
-					const uint32 af = (a + a2) / 2;    // Halfway boost.
-					boosted[i]      = (af << 24) | (argb & 0x00ffffffu);
-				}
-				gwin->layer_set_index_argb(conv_layer, boosted);
-			}
+		if (conv_layer < 0) {
+			return -1;
 		}
+		gwin->layer_set_ui_kind(conv_layer, Image_window::UiLayerConversations);
+	} else if (!GAME_SI) {
+		return conv_layer;
+	}
+
+	// Let the layer render translucent (Guardian/serpent) pixels with
+	// real texture alpha. The original engine applied this
+	// translucency twice for large faces - a full-screen tint plus the
+	// face drawn on top - so the face body appeared stronger. There
+	// is no full-screen tint here; drawing once looks too transparent
+	// but the full double application looks too strong, so use the
+	// midpoint between them.
+	const uint32* base = sman->get_translucency_argb();
+	if (base) {
+		uint32 boosted[256];
+		for (int i = 0; i < 256; i++) {
+			const uint32 argb = base[i];
+			if (argb == 0) {
+				boosted[i] = 0;
+				continue;
+			}
+			const uint32 a = (argb >> 24) & 0xff;
+			// a2 = opacity if the slot were applied twice.
+			const uint32 a2 = 255 - ((255 - a) * (255 - a)) / 255;
+			const uint32 af = (a + a2) / 2;    // Halfway boost.
+			boosted[i]      = (af << 24) | (argb & 0x00ffffffu);
+		}
+		// The SI Guardian uses 246 across the entire backdrop.
+		// XFORM.TBL maps the scene to greys, keeping shadows dark.
+		// Approximate that brightness with a 30% tint. Other faces use
+		// this index too, so restore the normal blend when he leaves.
+		if (GAME_SI && std::any_of(face_info.begin(), face_info.end(), [](const Npc_face_info* face) {
+				return face && face->face_num == 296 && !face->no_show_face;
+			})) {
+			boosted[246] = 0x4d38383cu;
+		}
+		gwin->layer_set_index_argb(conv_layer, boosted);
 	}
 	return conv_layer;
 }

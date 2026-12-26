@@ -299,6 +299,13 @@ static bool wounded_retreat(Actor* npc) {
 		|| npc->get_schedule_type() == Schedule::duel || !(npc->get_type_flags() & MOVE_ALL)) {
 		return false;
 	}
+	// Ordinary BG pirates and cyclopes keep fighting at 1-2 HP. Marking
+	// them routed also made the party stand down before the last hit.
+	// Named encounters (including the Dagger Isle cyclops) and explicit
+	// Flee orders have their own rules.
+	if (GAME_BG && (npc->get_shapenum() == 401 || npc->get_shapenum() == 501) && npc->is_tactical_monster()) {
+		return false;
+	}
 	const auto* info = npc->get_info().get_monster_info();
 	return !info || !info->cant_die();
 }

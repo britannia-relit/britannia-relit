@@ -267,6 +267,9 @@ namespace {
 	}
 
 	float clear_sky(const Light_frame& f) {
+		if (f.void_view) {
+			return 1.0f;
+		}
 		return (1.0f - smoothstep(0.10f, 0.96f, f.overcast)) * (1.0f - 0.85f * std::clamp(f.fog, 0.0f, 1.0f))
 			   * (1.0f - 0.8f * std::clamp(f.rain, 0.0f, 1.0f));
 	}
@@ -318,7 +321,7 @@ namespace {
 			shadow2   = 0;
 			sky       = {0.05f, 0.058f, 0.075f};
 			bounce    = {0.025f, 0.024f, 0.024f};
-		} else {
+		} else if (!f.void_view) {
 			if (f.overcast > 0) {
 				const float grey = (sky.r + sky.g + sky.b) / 3 * 1.15f;
 				key_color        = scale(key_color, 1.0f - 0.8f * f.overcast);
@@ -332,7 +335,7 @@ namespace {
 				haze_amount = 0.35f * f.fog;
 			}
 		}
-		if (f.rain > 0) {    // Grey, with a little haze in the distance.
+		if (f.rain > 0 && !f.void_view) {    // Grey, with a little haze in the distance.
 			const float grey = (sky.r + sky.g + sky.b) / 3;
 			sky              = mix(sky, {grey, grey, grey * 1.08f}, 0.5f * f.rain);
 			haze             = mix(haze, scale(sky, 0.9f), haze_amount > 0 ? 0.5f : 1.0f);
@@ -343,7 +346,7 @@ namespace {
 			bounce = {std::max(bounce.r, 0.12f), std::max(bounce.g, 0.11f), std::max(bounce.b, 0.10f)};
 		}
 		// Lightning (palette 10): a blinding blue-white light from high up.
-		const float flash = f.palette == 10 ? 1.0f : f.flash;
+		const float flash = f.void_view ? 0.0f : f.palette == 10 ? 1.0f : f.flash;
 		if (flash > 0) {
 			sky       = {sky.r + 0.5f * flash, sky.g + 0.55f * flash, sky.b + 0.7f * flash};
 			key_color = {2.6f * flash, 2.8f * flash, 3.4f * flash};
@@ -367,7 +370,7 @@ namespace {
 		// waxing, the west, where it set; waning, the east, where it'll
 		// rise; west is to the left, and a little up the screen), their
 		// colour (dimmed by the clouds and rain) and phase.
-		const float seen = f.dungeon || !f.on(Light_frame::Fx_moons)
+		const float seen = f.dungeon || f.void_view || !f.on(Light_frame::Fx_moons)
 								   ? 0.0f
 								   : keys.night * (1.0f - f.overcast) * (1.0f - f.overcast) * (1.0f - 0.8f * std::min(f.rain, 1.0f))
 											 * (1.0f - 0.7f * f.fog);
@@ -2193,24 +2196,27 @@ bool Light_renderer::prepare(
 		u.depth_cue2[0]  = mean_z;
 		u.depth_cue2[1]  = frame.classic() || frame.terrain_map.empty() ? 0.0f : frame.parallax;
 	}
+	// Mask the view only. A crystal ball must not reset the storm front
+	// or dry out the ground where the party is standing.
+	const bool weather = !frame.dungeon && !frame.void_view;
 	const auto& showers = frame.showers;
 	std::memcpy(u.showers, showers.grid, sizeof(u.showers));
 	u.rain_grid[0]   = showers.x;
 	u.rain_grid[1]   = showers.y;
 	u.rain_grid[2]   = showers.spacing;
-	u.rain_grid[3]   = showers.peak;
+	u.rain_grid[3]   = weather ? showers.peak : 0.0f;
 	u.rain_front[0]  = showers.front_x;
 	u.rain_front[1]  = showers.front_y;
 	u.rain_front[2]  = showers.age;
-	u.rain_front[3]  = showers.amount;
+	u.rain_front[3]  = weather ? showers.amount : 0.0f;
 	u.rain_ground[0] = frame.ground_held ? 1.0f : showers.initial_wetness;
-	u.weather[0]     = frame.rain;
-	u.weather[1]     = frame.snow;
+	u.weather[0]     = weather ? frame.rain : 0.0f;
+	u.weather[1]     = weather ? frame.snow : 0.0f;
 	// (The ground outside stays wet or snowy while the party is underground;
 	// a cave's floor doesn't.)
-	u.weather[2]     = frame.dungeon ? 0.0f : frame.wetness;
-	u.weather[3]     = frame.dungeon ? 0.0f : frame.snow_cover;
-	u.sky_extra[0]   = frame.clouds;
+	u.weather[2]     = weather ? frame.wetness : 0.0f;
+	u.weather[3]     = weather ? frame.snow_cover : 0.0f;
+	u.sky_extra[0]   = weather ? frame.clouds : 0.0f;
 	// The G-buffer already includes the scroll margin, floes and the
 	// ground under swaying trees. Check it without a GPU readback. Begin
 	// warming up the sea while the first water is still off screen.
@@ -2229,10 +2235,10 @@ bool Light_renderer::prepare(
 	u.river_info[1] = float(frame.river_ty);
 	u.river_info[2] = float(Light_frame::river_map_size * 2);
 	u.river_info[3] = frame.hd_water && !frame.dungeon && !frame.river_map.empty() ? 1.0f : 0.0f;
-	u.winter[0]     = frame.dungeon ? 0.0f : frame.gale;
+	u.winter[0]     = weather ? frame.gale : 0.0f;
 	u.winter[1]     = frame.gale_drift;
-	u.winter[2]     = frame.dungeon ? 0.0f : frame.ice;
-	u.winter[3]     = frame.dungeon ? 0.0f : frame.overcast;
+	u.winter[2]     = weather ? frame.ice : 0.0f;
+	u.winter[3]     = weather ? frame.overcast : 0.0f;
 	const bool sea_on = frame.sea_sim && has_water && frame.hd_water && !frame.dungeon && !frame.classic();
 	u.sea_info[0]   = sea_on ? 1.0f : 0.0f;
 	u.sea_info[1]   = frame.sea_swell;
@@ -2240,7 +2246,7 @@ bool Light_renderer::prepare(
 	u.sea_info[3]   = frame.wake_alpha;
 	// Lights glow in the air: a lot in caves, a little in fog and at night.
 	u.env[0] = frame.dungeon ? 1.0f : 0.0f;
-	u.env[1] = frame.dungeon ? 1.0f : std::max(0.6f * frame.fog, 0.25f + 0.2f * frame.rain);
+	u.env[1] = frame.dungeon ? 1.0f : frame.void_view ? 0.0f : std::max(0.6f * frame.fog, 0.25f + 0.2f * frame.rain);
 	u.env[2] = frame.dungeon ? 0.35f : 0.0f;
 	u.env[3] = frame.ceiling;
 	view_src[0]      = view.x;
@@ -2431,7 +2437,7 @@ bool Light_renderer::prepare(
 		u.drips[n][3] = d.phase;
 		n++;
 	}
-	u.extra[1] = float(n);
+	u.extra[1] = frame.void_view ? 0.0f : float(n);
 	n          = 0;
 	for (const Carpet& c : frame.carpets) {    // (Thickness 0: none.)
 		if (n == max_carpets) {

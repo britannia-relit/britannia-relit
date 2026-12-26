@@ -672,7 +672,9 @@ vec3 reflection(
 		float reach, out float found) {
 	vec3 r     = reflect(-V, N);
 	vec2 start = gp + N.xy * 3.0;
-	vec3 refl  = reflected_sky(r);
+	// Even a partial miss in a cave must not mix in daylight. The
+	// pool pass supplies the torchlit ceiling for the missing rays.
+	vec3 refl  = env.x > 0.5 ? vec3(0.0) : reflected_sky(r);
 	found      = 0.0;
 	for (int i = 1; i <= steps; i++) {
 		float t = (float(i) - phase) * stride;    // Height of the ray above the surface, world units.
@@ -1332,7 +1334,7 @@ void main() {
 		// Cave pools come from the rock and drips, including under a ceiling.
 		// Match lighting.frag so the roof grid cannot cut a pool into squares.
 		if ((weather.z > 0.15 || cave) && fx_wet() && (flags_of(g) & GROUND) != 0 && ice_cover < 1.0
-			&& (mat == MAT_SOLID || mat == MAT_POLISHED || mat == MAT_TRACK) && above_terrain(g, gt) < 3.0
+			&& pool_floor(mat, cave) && above_terrain(g, gt) < 3.0
 			&& (cave || !sheltered(floor_point))) {
 			float level = cave ? cave_pool_level(street) : street_level(street, ground_wetness(street), mat);
 			float stone = stone_height(gt);
@@ -1341,7 +1343,7 @@ void main() {
 			}
 			// A shallow film over rough cave stone. Feather the waterline
 			// and keep individual game texels from punching square holes.
-			float pz = cave ? smoothstep(-0.09, 0.095, level - 0.6 * stone) : puddle_water(stone, level) * (1.0 - ice_cover);
+			float pz = cave ? cave_water(stone, level) : puddle_water(stone, level) * (1.0 - ice_cover);
 			if (pz > 0.0) {
 				puddle_cover = pz;
 				float depth = clamp((level - stone) / 0.18, 0.0, 1.0);
@@ -1381,7 +1383,7 @@ void main() {
 				float reflectance;
 				vec3 bed;
 				if (cave) {
-					refl = mix(cave_roof(gp, N), refl * 0.88, found);
+					refl = refl * 0.88 + cave_roof(gp, N) * (1.0 - found);
 					reflectance = clamp(0.22 + fresnel * 1.4 + 0.14 * depth + 0.06 * found * pool, 0.22, 0.52);
 					bed = lit * mix(0.90, 0.68, depth);
 				} else {
@@ -1510,7 +1512,7 @@ void main() {
 			vec2  wq = wp + z0;    // In the world (lighting.frag's Pw).
 			// (Dry under a roof, and under snow; wetter in patches, as
 			// the colour is.  In caves, the floor's wet round the pools.)
-			float wetness = cave ? (z0 < 3.0 ? 0.7 * smoothstep(-0.3, 0.0, cave_pool_level(wq)) : 0.0)
+			float wetness = cave ? ((wflags & GROUND) != 0 && above_terrain(g, gt) < 3.0 ? 0.7 * smoothstep(-0.3, 0.0, cave_pool_level(wq)) : 0.0)
 						  : sheltered(vec3(gp + z0, z0)) ? 0.0 : ground_wetness(wq) * (1.0 - snow_on_ground(wq));
 			// (Not on a narrow top, a wall's or a rail's: a strip a few
 			// texels wide mirrors nothing one can make out, and what was

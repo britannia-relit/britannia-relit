@@ -3875,6 +3875,12 @@ int Game_window::get_guard_shape() {
 	// Base on avatar's position.
 	const Tile_coord pos = Game_window::get_instance()->main_actor->get_tile();
 	if (!GAME_SI) {    // Default (BG).
+		// Dagger Isle has no town watch. An attack on the cyclops at
+		// his camp can alert nearby allies, but cannot summon guards.
+		if (GAME_BG && Game::get_modtitle().empty() && Game_window::get_instance()->get_map()->get_num() == 0
+			&& pos.tx >= 2592 && pos.tx < 2880 && pos.ty >= 720 && pos.ty < 1328) {
+			return -1;
+		}
 		return 0x3b2;
 	}
 	// Moonshade?

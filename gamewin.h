@@ -139,6 +139,7 @@ class Game_window {
 	std::vector<Dead_body*>   bodies;          // Corresponding Dead_body's.
 	// Rendering info:
 	int      scrolltx, scrollty;    // Top-left tile of screen.
+	TileRect remote_view{0, 0, 0, 0};    // Tiles shown by a crystal ball until the next world repaint.
 	TileRect scroll_bounds;         // Walking outside this scrolls.
 	// Dirty rectangles (kept apart, so people walking at opposite sides of
 	// the screen don't make it repaint everything in between).

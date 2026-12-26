@@ -338,6 +338,10 @@ void Hd_object_table::load() {
 										   : surf)[shape] = true;
 						if (cmd == "snow") {    // (Lit as snow too.)
 							shape_materials.emplace_back(shape, Gbuf::Snow);
+						} else if (cmd == "snowcap") {
+							// The snow mask needs a stone base even when the
+							// translated name doesn't contain "mountain".
+							shape_materials.emplace_back(shape, Gbuf::Stone);
 						}
 					}
 				}

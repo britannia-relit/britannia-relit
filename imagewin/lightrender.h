@@ -334,6 +334,8 @@ struct Light_frame {
 	int                        roof_tx      = 0;
 	int                        roof_ty      = 0;
 	int                        avatar_lift  = 0;
+	int                        roof_skip    = -1;    // First lift hidden when building the roof map.
+	bool                       void_view    = false; // The camera is looking into the ether.
 	int                        avatar_floor = 0;    // Its lift, over the land (terrain.h).
 	bool                       inside       = false;    // Roofs over the Avatar hidden.
 	bool  dungeon     = false;

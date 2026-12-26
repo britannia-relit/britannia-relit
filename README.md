@@ -29,7 +29,7 @@
 </p>
 
 > [!NOTE]
-> **This is a beta release (v0.3.1).** It is very playable, but expect rough edges, and keep backups of your saves.
+> **This is a beta release (v0.3.2).** It is very playable, but expect rough edges, and keep backups of your saves.
 > It has been played and tested mostly on **Linux**. The Windows and macOS builds are made automatically and have had
 > far less testing so far, so reports from those systems are especially welcome.
 
