@@ -654,7 +654,7 @@ public:
 			const SDL_Surface* surface, const uint32* surface_plane, const uint32* normal_plane,
 			const uint32* ceiling_plane, const unsigned char* effects, const unsigned char* glass, const uint32* tree_front,
 			const unsigned char* albedo, const unsigned char* live, const Light_frame& frame, int origin_x, int origin_y,
-			const SDL_FRect& view, bool export_depth = false);
+			const SDL_FRect& view, const SDL_FRect& whole, bool export_depth = false);
 
 	// Draw the prepared frame's view to 'dst' on the window (null = all of
 	// it).  The window must be the render target.
@@ -814,6 +814,7 @@ private:
 	std::vector<uint8>     uniforms;    // Frame_uniforms (lightrender.cc).
 	bool                   finish       = false;    // Use the post pass this frame.
 	float                  view_src[4]  = {};    // x, y, w, h.
+	float                  view_whole[4] = {};    // (The same, when not zoomed in.)
 	int                    width        = 0;
 	int                    height       = 0;
 	int                    out_width    = 0;

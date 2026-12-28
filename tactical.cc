@@ -321,6 +321,13 @@ namespace {
 			return {int(std::lround(sx * ratio_x)), int(std::lround(sy * ratio_y))};
 		}
 
+		// (In the world: zoomed with it.)
+		std::pair<int, int> world(int gx, int gy) const {
+			int sx, sy;
+			window()->get_win()->world_to_screen(gx, gy, sx, sy);
+			return {int(std::lround(sx * ratio_x)), int(std::lround(sy * ratio_y))};
+		}
+
 		Hud_rect gump_box(const TileRect& g) const {
 			const auto [cx, cy] = screen(g.x + g.w / 2, g.y + g.h / 2);
 			const float f       = CombatOrder_gump::display_scale();
@@ -1006,8 +1013,8 @@ namespace Tactical {
 				if (!gw->get_game_rect().intersects(r)) {
 					continue;
 				}
-				const auto [left, top]     = l.screen(r.x, r.y);
-				const auto [right, bottom] = l.screen(r.x + r.w, r.y + r.h);
+				const auto [left, top]     = l.world(r.x, r.y);
+				const auto [right, bottom] = l.world(r.x + r.w, r.y + r.h);
 				boxes.push_back({left, top, right - left, bottom - top});
 			}
 			return boxes;
@@ -1035,7 +1042,7 @@ namespace Tactical {
 			std::vector<Combat_label> labels;
 			for (Actor* actor : labelled) {
 				const auto rect   = gw->get_shape_rect(actor);
-				auto [x, y] = l.screen(rect.x + rect.w / 2, rect.y);
+				auto [x, y] = l.world(rect.x + rect.w / 2, rect.y);
 				// A retreating foe may shout as the player pauses. Leave the
 				// overhead text its own row at the current text-effect scale.
 				if (gw->get_effects()->has_text_effect(actor)) {
@@ -1486,7 +1493,9 @@ namespace Tactical {
 		}
 		// Walk there (within a tile).
 		const int        lift = who->get_lift();
-		const Tile_coord dest(gw->screen_tile_x(x + 4 * lift), gw->screen_tile_y(y + 4 * lift), lift);
+		int              tx, ty;
+		gw->ground_tile_at(x, y, tx, ty, 4 * lift);
+		const Tile_coord dest(tx, ty, lift);
 		give_order(who, Combat_order::move, nullptr, dest);
 		return true;
 	}
@@ -1813,7 +1822,7 @@ namespace Tactical {
 				if (foe != hover && fleeing_enemy(foe)) {
 					const auto r = gw->get_shape_rect(foe);
 					if (gw->get_game_rect().intersects(r)) {
-						fleeing.push_back(l.screen(r.x + r.w / 2, r.y + r.h));
+						fleeing.push_back(l.world(r.x + r.w / 2, r.y + r.h));
 					}
 				}
 			}
@@ -1836,7 +1845,7 @@ namespace Tactical {
 					gw->get_shape_location(other, ox, oy);
 					const auto* shape = other->get_shape();
 					if (shape && shape->has_point(x - 4 - ox, y - 10 - oy) && member->lt(*other) == 1) {
-						obscured.push_back(l.screen(x - 4, y + 1));
+						obscured.push_back(l.world(x - 4, y + 1));
 						break;
 					}
 				}
@@ -1848,7 +1857,10 @@ namespace Tactical {
 		auto   mix   = [&](size_t value) {
             stamp ^= value + 0x9e3779b9u + (stamp << 6) + (stamp >> 2);
 		};
-		for (int value : {l.width, l.height, int(is_paused), int(st.targeting), int(st.slow), int(gw->in_combat()),
+		// (Where the world's corners are: zoomed, everything over it moves.)
+		const auto [zoom_left, zoom_top]     = l.world(0, 0);
+		const auto [zoom_right, zoom_bottom] = l.world(gw->get_width(), gw->get_height());
+		for (int value : {l.width, l.height, zoom_left, zoom_top, zoom_right, zoom_bottom, int(is_paused), int(st.targeting), int(st.slow), int(gw->in_combat()),
 						  st.gump ? st.gump->get_x() : -1, st.gump ? st.gump->get_y() : -1,
 						  who ? who->get_npc_num() : -1, hover ? hover->get_npc_num() : -1, hover ? mouse_x : 0,
 						  hover ? mouse_y : 0}) {
@@ -2047,7 +2059,7 @@ namespace Tactical {
 			if (auto object = result.actor.lock(); object && object->get_map() == gw->get_map()) {
 				tile = object->get_tile();
 			}
-			const auto [x, y] = l.screen(gw->tile_screen_x(tile.tx) + result.offset_x, gw->tile_screen_y(tile.ty) + result.offset_y);
+			const auto [x, y] = l.world(gw->tile_screen_x(tile.tx) + result.offset_x, gw->tile_screen_y(tile.ty) + result.offset_y);
 			const int    size   = px(result.text.size() > 5 ? 18 : 28);
 			const int    alpha  = int(255 * std::clamp((1.0f - age) / 0.35f, 0.0f, 1.0f));
 			const uint32 colour = (result.colour & 0x00ffffffu) | (uint32(alpha) << 24);

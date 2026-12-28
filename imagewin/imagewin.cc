@@ -1601,6 +1601,18 @@ void Image_window::game_to_screen(int gx, int gy, bool fast, int& sx, int& sy) {
 	}
 }
 
+void Image_window::world_to_screen(int gx, int gy, int& sx, int& sy) {
+	if (get_zoom() <= 1.0f) {
+		game_to_screen(gx, gy, false, sx, sy);
+		return;
+	}
+	auto x = float(gx);
+	auto y = float(gy);
+	zoomed(x, y);
+	sx = int(std::floor((x - get_start_x()) * scale * get_display_width() / inter_width));
+	sy = int(std::floor((y - get_start_y()) * scale * get_display_height() / inter_height));
+}
+
 bool Image_window::get_draw_dims(int sw, int sh, int scale, FillMode fillmode, int& gw, int& gh, int& iw, int& ih) {
 	// Handle each type separately
 
@@ -2501,6 +2513,7 @@ void Image_window::update_frame(int x, int y, int w, int h, bool for_screenshot)
 			layers_drawn = false;
 			SDL_FRect fullrect{};
 			const bool scaled = update_classic(x, y, w, h, fullrect);
+			fullrect          = zoomed_part(fullrect);
 			if (!SDL_SetRenderTarget(screen_renderer, output) || !scaled
 				|| !SDL_RenderTexture(screen_renderer, screen_texture_a, &fullrect, nullptr)) {
 				classic_stale = true;
@@ -2566,8 +2579,9 @@ bool Image_window::prepare_lit() {
 	const size_t    plane = gbuffer_store.size() / 2;
 	// Consume one offset on the regular presentation. Several quakes in
 	// the same tick share the frame, leaving the world buffers untouched.
-	const SDL_FRect view = {float(guard_band - quake_x), float(guard_band - quake_y),
-							float(draw_surface->w - 2 * guard_band), float(draw_surface->h - 2 * guard_band)};
+	const SDL_FRect whole = {float(guard_band - quake_x), float(guard_band - quake_y),
+							 float(draw_surface->w - 2 * guard_band), float(draw_surface->h - 2 * guard_band)};
+	const SDL_FRect view  = zoomed_part(whole);
 	quake_x = quake_y = 0;
 	// (The origin isn't taken from ibuf, which points at a layer while one
 	// is being painted.)
@@ -2578,7 +2592,23 @@ bool Image_window::prepare_lit() {
 	return lighting->prepare(
 			draw_surface, gbuffer_store.data(), gbuffer_store.data() + plane, ceiling_store.data(), fx_store.data(),
 			glass_store.data(), tree_tracking && !tree_store.empty() ? tree_store.data() : nullptr, albedo, live, frame,
-			int(gbuffer_origin % draw_surface->pitch), int(gbuffer_origin / draw_surface->pitch), view, export_depth);
+			int(gbuffer_origin % draw_surface->pitch), int(gbuffer_origin / draw_surface->pitch), view, whole, export_depth);
+}
+
+/*
+ *  The part of the picture (however large it's stored) shown when zoomed in.
+ */
+
+SDL_FRect Image_window::zoomed_part(const SDL_FRect& whole) {
+	const float z  = get_zoom();
+	const auto  fw = float(get_full_width());
+	const auto  fh = float(get_full_height());
+	if (z <= 1.0f || fw <= 0 || fh <= 0) {
+		return whole;
+	}
+	const float off = 1.0f - 1.0f / z;
+	return {whole.x + (zoom_x - get_start_x()) * off * whole.w / fw, whole.y + (zoom_y - get_start_y()) * off * whole.h / fh,
+			whole.w / z, whole.h / z};
 }
 
 /*

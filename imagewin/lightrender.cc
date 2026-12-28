@@ -2104,7 +2104,8 @@ void Light_renderer::compose_scene(const Light_frame& frame, int origin_x, int o
 bool Light_renderer::prepare(
 		const SDL_Surface* surface, const uint32* surface_plane, const uint32* normal_plane, const uint32* ceiling_plane,
 		const unsigned char* effects, const unsigned char* glass, const uint32* tree_front, const unsigned char* albedo,
-		const unsigned char* live, const Light_frame& frame, int origin_x, int origin_y, const SDL_FRect& view, bool export_depth) {
+		const unsigned char* live, const Light_frame& frame, int origin_x, int origin_y, const SDL_FRect& view, const SDL_FRect& whole,
+		bool export_depth) {
 	if (frame.lut != lut_loaded) {
 		load_lut(frame.lut);
 	}
@@ -2253,6 +2254,10 @@ bool Light_renderer::prepare(
 	view_src[1]      = view.y;
 	view_src[2]      = view.w;
 	view_src[3]      = view.h;
+	view_whole[0]    = whole.x;
+	view_whole[1]    = whole.y;
+	view_whole[2]    = whole.w;
+	view_whole[3]    = whole.h;
 	finish           = !frame.classic() && (frame.view == 0 || frame.view == 11 || frame.view == 13);    // (11, 13: the fog's and the gale's debug views, air.frag.)
 	compute_sky(frame, u);
 	int count = 0;
@@ -2779,8 +2784,8 @@ bool Light_renderer::draw(const SDL_FRect* dst, bool* encoded_depth, const std::
 	// transfers. Shade the world once per game pixel, keeping UI and
 	// subpixel tree movement at the requested output resolution.
 	if (encoded_depth && Light_frame::get().crt_kind == 0) {
-		ow = std::max(1, int(std::lround(src.w)));
-		oh = std::max(1, int(std::lround(src.h)));
+		ow = std::max(1, int(std::lround(view_whole[2])));
+		oh = std::max(1, int(std::lround(view_whole[3])));
 	}
 	if (!finish || !resize_output(ow, oh)) {
 		// Original look and debug views go straight to the screen.
@@ -2845,7 +2850,10 @@ bool Light_renderer::draw(const SDL_FRect* dst, bool* encoded_depth, const std::
 			std::copy(game_area, game_area + 4, u.crt4);
 		}
 		SDL_SetRenderTarget(renderer, window);
+		// (Zoomed in, the tube still has as many lines.)
+		std::copy(view_whole, view_whole + 4, u.view_rect);
 		set_uniforms(crt_state);
+		std::copy(view_src, view_src + 4, u.view_rect);
 		SDL_SetGPURenderState(renderer, crt_state);
 		const bool ok = SDL_RenderTexture(renderer, crt_src, nullptr, dst);
 		SDL_SetGPURenderState(renderer, nullptr);

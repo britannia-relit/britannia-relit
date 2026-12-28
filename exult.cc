@@ -1486,6 +1486,7 @@ static void Handle_events() {
 		gwin->update_smooth_walk(SDL_GetTicks());
 		Relit_sounds::update_footsteps();
 		gwin->update_hover(SDL_GetTicks());
+		gwin->update_zoom(SDL_GetTicks());
 		gwin->update_clock();
 		if (!editing_paused) {
 			gwin->update_wildlife(SDL_GetTicks());
@@ -2000,10 +2001,15 @@ static void Handle_event(SDL_Event& event) {
 					event.wheel.y, event.wheel.x, Mouse::mouse()->get_mousex(), Mouse::mouse()->get_mousey())) {
 			break;    // consumed by gump
 		}
+		// Zoom in and out.  With Shift or Alt, or editing the map, scroll.
+		const SDL_Keymod mod = SDL_GetModState();
+		if (!cheat.in_map_editor() && !(mod & (SDL_KMOD_SHIFT | SDL_KMOD_ALT))) {
+			gwin->zoom_by(event.wheel.y);
+			break;
+		}
 		if (!cheat() || !gwin->can_scroll_with_mouse()) {
 			break;
 		}
-		const SDL_Keymod mod = SDL_GetModState();
 		if (event.wheel.y > 0) {
 			if (mod & SDL_KMOD_ALT) {
 				ActionScrollLeft(nullptr);
@@ -2731,6 +2737,7 @@ void Wizard_eye(long msecs    // Length of time in milliseconds.
 	const uint32 stop_time    = SDL_GetTicks() + msecs;
 	uint32       last_repaint = 0;    // For insuring animation repaints.
 	bool         timeout      = false;
+	gwin->hold_zoom(true);    // (The eye's painted over the view.)
 	while (!timeout) {
 		if (touchui != nullptr) {
 			touchui->showButtonControls();
@@ -2846,6 +2853,7 @@ void Wizard_eye(long msecs    // Length of time in milliseconds.
 		Mouse::mouse()->hide();
 	}
 	gwin->center_view(gwin->get_main_actor()->get_tile());
+	gwin->hold_zoom(false);
 }
 
 void increase_scaleval() {

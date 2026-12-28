@@ -1094,7 +1094,10 @@ USECODE_INTRINSIC(click_on_item) {
 			return Usecode_value(0);
 		}
 		// Get abs. tile coords. clicked on.
-		t = Tile_coord(gwin->screen_tile_x(x), gwin->screen_tile_y(y), 0);
+		int tx;
+		int ty;
+		gwin->ground_tile_at(x, y, tx, ty);
+		t = Tile_coord(tx, ty, 0);
 		// Look for obj. in open gump.
 		Gump* gump = gumpman->find_gump(x, y);
 		if (gump) {

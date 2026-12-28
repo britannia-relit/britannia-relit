@@ -298,6 +298,7 @@ You'll need a graphics card with **Vulkan** (Windows, Linux) or **Metal** (macOS
 
 | Key | What it does |
 |---|---|
+| **Mouse wheel** | Zoom in on the world, up to four times, and out again (over an open window it scrolls that; with cheats on, **Shift**+wheel scrolls the view) |
 | **F7** | The new lighting on and off |
 | **Shift+F7** | Lighting options: quality presets and a switch for every effect |
 | **F8** | Test window: jump to places, set the time, weather, season and moons |

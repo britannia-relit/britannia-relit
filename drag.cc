@@ -44,6 +44,7 @@
 #include "paths.h"
 #include "ucmachine.h"
 
+#include <cmath>
 #include <iostream> /* Debugging */
 
 using std::cout;
@@ -390,6 +391,8 @@ void Dragging_info::paint_obj_to_layer() {
 			sy = 1.0f;
 		}
 	}
+	sx *= iwin->get_zoom();    // (As large as things in the world are.)
+	sy *= iwin->get_zoom();
 	if (Mouse::mouse()) {
 		float px = sx;
 		float py = sy;
@@ -658,6 +661,10 @@ bool Dragging_info::drop_on_map(
 	if (posx == -1000) {    // Unless we never painted.
 		posx = x;
 		posy = y;
+	} else {
+		// (Zoomed in, it's drawn larger, and so further from the mouse.)
+		posx = mousex + int(std::lround(float(paintx - mousex) * gwin->get_win()->get_zoom()));
+		posy = mousey + int(std::lround(float(painty - mousey) * gwin->get_win()->get_zoom()));
 	}
 	int lift;
 	// Was it dropped on something?

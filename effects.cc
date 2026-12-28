@@ -120,6 +120,11 @@ void Effects_manager::add_text(const char* msg, Game_object* item) {
  */
 
 void Effects_manager::add_text(const char* msg, int x, int y) {
+	auto wx = float(x);
+	auto wy = float(y);
+	gwin->get_win()->unzoom(wx, wy);
+	x = int(wx);
+	y = int(wy);
 	texts.emplace_front(
 			std::make_unique<Text_effect>(msg, gwin->screen_tile_x(x), gwin->screen_tile_y(y), gwin));
 }
@@ -1338,7 +1343,24 @@ void Text_effect::paint_to_layer() {
 	const float f = iwin->get_ui_scale_factor(Image_window::UiLayerTextEffects);
 	int         csx;
 	int         csy;
-	iwin->game_to_screen(pos.x + pos.w / 2, pos.y, false, csx, csy);
+	const Game_object_shared over = item.lock();
+	if (over && gwin->get_gump_man()->find_gump(over.get())) {
+		iwin->game_to_screen(pos.x + pos.w / 2, pos.y, false, csx, csy);
+	} else {
+		iwin->world_to_screen(pos.x + pos.w / 2, pos.y, csx, csy);
+		// (Zoomed in, those left out of the picture aren't heard.)
+		int left;
+		int top;
+		int right;
+		int bottom;
+		iwin->world_to_screen(pos.x, pos.y, left, top);
+		iwin->world_to_screen(pos.x + pos.w, pos.y + pos.h, right, bottom);
+		if (iwin->get_zoom() > 1.0f
+			&& (right <= 0 || bottom <= 0 || left >= iwin->get_display_width() || top >= iwin->get_display_height())) {
+			gwin->layer_set_visible(text_layer, false);
+			return;
+		}
+	}
 	const int dw = static_cast<int>(static_cast<float>(w) * f);
 	const int dh = static_cast<int>(static_cast<float>(h) * f);
 	const int sw = iwin->get_display_width();

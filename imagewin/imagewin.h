@@ -414,6 +414,7 @@ protected:
 	// Only scale the classic image when it will actually be displayed.
 	bool classic_stale = true;
 	bool update_classic(int x, int y, int w, int h, SDL_FRect& fullrect);
+	SDL_FRect zoomed_part(const SDL_FRect& whole);
 	void update_frame(int x, int y, int w, int h, bool for_screenshot);
 
 	SDL_Surface* paletted_surface;    // Surface that palette is set on (Example
@@ -424,6 +425,10 @@ protected:
 	// True-colour lighting (lightrender.h).  Null when off or unavailable.
 	static bool     hd_lighting_wanted;
 	int quake_x = 0, quake_y = 0;    // One presentation, in game pixels.
+	// The view zoomed in: how much, about the spot (game pixels) that stays put.
+	float zoom   = 1.0f;
+	float zoom_x = 0;
+	float zoom_y = 0;
 	Light_renderer* lighting = nullptr;    // Owned; freed with the renderer.
 	// Lighting G-buffer for ibuf: one uint32 per byte of draw_surface.
 	std::vector<uint32> gbuffer_store;
@@ -653,6 +658,33 @@ public:
 		quake_y = dy;
 	}
 
+	/*
+	 *	Zoom in on the world.  Only the part of it that's presented changes:
+	 *	it's painted as before, then lit at the screen's own resolution.
+	 *	Windows, text and the pointer aren't zoomed, and positions "in game
+	 *	pixels" for them (canvas_to_game()) don't know about it: a spot in
+	 *	the world painted at one shows at zoomed(), and unzoom() is back.
+	 */
+	void set_zoom(float z, float x, float y) {
+		zoom   = z > 1.0f ? z : 1.0f;
+		zoom_x = x;
+		zoom_y = y;
+	}
+
+	float get_zoom() const {
+		return scene_mode ? 1.0f : zoom;
+	}
+
+	void unzoom(float& x, float& y) const {
+		x = zoom_x + (x - zoom_x) / get_zoom();
+		y = zoom_y + (y - zoom_y) / get_zoom();
+	}
+
+	void zoomed(float& x, float& y) const {
+		x = zoom_x + (x - zoom_x) * get_zoom();
+		y = zoom_y + (y - zoom_y) * get_zoom();
+	}
+
 	// The effects layer (see fx_store), or null when there's no lighting.
 	Image_buffer8* get_fx_buffer();
 	// The ceiling layer (see ceiling_store), or null when there's no lighting.
@@ -702,6 +734,8 @@ public:
 	// Layer placement and saved gump positions use the canvas before CRT distortion.
 	void canvas_to_game(int sx, int sy, bool fast, int& gx, int& gy);
 	void game_to_screen(int gx, int gy, bool fast, int& sx, int& sy);
+	// Where a spot in the world (painted at gx, gy) shows, zoomed or not.
+	void world_to_screen(int gx, int gy, int& sx, int& sy);
 
 	int get_scaler() {    // Returns 1 or 2.
 		return scaler;

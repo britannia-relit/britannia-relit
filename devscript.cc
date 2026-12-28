@@ -1593,6 +1593,19 @@ namespace {
 			std::cout << std::endl;
 			gwin->set_all_dirty();
 			return 50;
+		} else if (cmd == "zoom") {    // zoom [z]: straight to z times as large (1 to 4).
+			float z;
+			if (in >> z) {
+				gwin->set_zoom(z, true);
+			}
+			std::cout << "[dev] zoom " << gwin->get_zoom() << std::endl;
+			return 50;
+		} else if (cmd == "wheel") {    // wheel <n>: the mouse wheel turned n notches (below 0, towards you).
+			SDL_Event event{};
+			event.type = SDL_EVENT_MOUSE_WHEEL;
+			in >> event.wheel.y;
+			SDL_PushEvent(&event);
+			return 50;
 		} else if (cmd == "view") {
 			in >> Light_frame::get().view;
 			gwin->set_all_dirty();

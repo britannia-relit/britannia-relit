@@ -9117,6 +9117,7 @@ void Game_window::paint_dirty() {
 		}
 	}
 	clear_dirty();
+	apply_zoom();
 	prof_paint = int((SDL_GetPerformanceCounter() - t0) * 1000000 / SDL_GetPerformanceFrequency());
 }
 

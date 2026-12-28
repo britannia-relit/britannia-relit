@@ -563,6 +563,7 @@ Game_window::Game_window(
  *  Blank out screen.
  */
 void Game_window::clear_screen(bool update) {
+	win->set_zoom(1.0f, 0, 0);    // (Not the world, until that's painted again.)
 	win->BeginPaintIntoGuardBand(nullptr, nullptr, nullptr, nullptr);
 	win->fill8(0, win->get_full_width(), win->get_full_height(), win->get_start_x(), win->get_start_y());
 
@@ -1373,6 +1374,17 @@ int Game_window::screen_tile_y(int y) const {
 // Match parallax_uv in post.frag, including its quantised terrain and
 // iteration count. Using the full precision land here misses small objects.
 void Game_window::world_pixel(int& x, int& y) const {
+	// (Zoomed in, it's a part of the picture, whose middle the parallax goes
+	// by.)
+	const bool in_view = x >= 0 && x < get_width() && y >= 0 && y < get_height();
+	float      px = float(x) + 0.5f, py = float(y) + 0.5f;
+	float      cx = get_width() * 0.5f, cy = get_height() * 0.5f;
+	if (win->get_zoom() > 1.0f) {
+		win->unzoom(px, py);
+		win->unzoom(cx, cy);
+		x = int(std::floor(px));
+		y = int(std::floor(py));
+	}
 	const auto& f = Light_frame::get();
 	constexpr int W = Light_frame::roof_map_w, H = Light_frame::roof_map_h;
 	if (f.parallax <= 0 || f.classic() || f.dungeon || f.terrain_map.size() != size_t(W * H)
@@ -1380,7 +1392,7 @@ void Game_window::world_pixel(int& x, int& y) const {
 		return;
 	}
 	Image_buffer8* ib = win->get_ib8();
-	if (x < 0 || x >= get_width() || y < 0 || y >= get_height()
+	if (!in_view || x < 0 || x >= get_width() || y < 0 || y >= get_height()
 		|| (ib->get_gbuffer() && (ib->get_gbuffer()[y * ib->get_line_width() + x] & (Gbuf::Unlit << 16)))) {
 		return;
 	}
@@ -1392,8 +1404,7 @@ void Game_window::world_pixel(int& x, int& y) const {
 		const float b = h[W] + (u - int(u)) * (h[W + 1] - h[W]);
 		return (a + (v - int(v)) * (b - a)) * 0.25f;
 	};
-	const float cx = get_width() * 0.5f, cy = get_height() * 0.5f;
-	float sx = x + 0.5f, sy = y + 0.5f;
+	float sx = px, sy = py;
 	for (int i = 0; i < 3; ++i) {
 		float h = height(sx, sy);
 		if (f.terrain_raised) {
@@ -1402,11 +1413,87 @@ void Game_window::world_pixel(int& x, int& y) const {
 			}
 		}
 		const float scale = 1.0f / (1.0f + f.parallax * h);
-		sx = cx + (x + 0.5f - cx) * scale;
-		sy = cy + (y + 0.5f - cy) * scale;
+		sx = cx + (px - cx) * scale;
+		sy = cy + (py - cy) * scale;
 	}
 	x = int(sx);
 	y = int(sy);
+}
+
+/*
+ *  Zooming in on the world (Image_window::set_zoom).  The closer in, the
+ *  nearer the Avatar comes to the middle of the screen: the view lets them
+ *  wander off towards its edges, where they'd see little of what's ahead.
+ *  Never further than what's painted, though.
+ */
+
+void Game_window::zoom_by(float steps) {
+	constexpr float step = 1.15f;    // A notch.
+	set_zoom(zoom_target * std::pow(step, steps), false);
+}
+
+void Game_window::set_zoom(float z, bool now) {
+	zoom_target = std::clamp(z, 1.0f, max_zoom);
+	if (zoom_target < 1.01f) {
+		zoom_target = 1.0f;
+	}
+	if (now) {
+		zoom = zoom_target;
+	}
+	zoom_time = SDL_GetTicks();
+	apply_zoom();
+	set_all_dirty();    // (The names and words over it move too.)
+}
+
+void Game_window::hold_zoom(bool on) {
+	zoom_held = on;
+	apply_zoom();
+}
+
+void Game_window::update_zoom(uint32 now) {
+	if (zoom != zoom_target) {
+		// (Even steps in how much larger, so it's as quick in as out.)
+		const float left = std::log(zoom_target / zoom);
+		const float gone = 1.0f - std::exp(-float(std::min(now - zoom_time, 100u)) / 80.0f);
+		zoom             = std::abs(left) < 0.002f ? zoom_target : zoom * std::exp(left * gone);
+		set_all_dirty();
+	}
+	zoom_time = now;
+	apply_zoom();
+}
+
+void Game_window::apply_zoom() {
+	Actor* who = get_camera_actor();
+	if (zoom_held || zoom <= 1.0f || !who || cheat.in_map_editor() || World_editor::paused()) {
+		win->set_zoom(1.0f, 0, 0);
+		return;
+	}
+	int x;
+	int y;
+	get_shape_location(who, x, y);
+	// (Not the bobbing of the carpet, or being hit: the world would sway.)
+	if (moving_barge && moving_barge->contains(who)) {
+		y += hover_bob;
+	}
+	int rx = 0;
+	int ry = 0;
+	Tactical::apply_reaction(who, frame_ticks, rx, ry);
+	x -= rx;
+	y -= ry;
+	if (x < 0 || x >= get_width() || y < 0 || y >= get_height()) {
+		x = get_width() / 2;    // (The view's elsewhere.)
+		y = get_height() / 2;
+	}
+	// (Bodies are drawn up and left of the feet.)
+	// The left (top) edge of what's shown, and the spot that stays put for it.
+	const auto fixed = [this](float middle, float start, float size) {
+		const float cut  = 1.0f - 1.0f / zoom;
+		const float edge = std::clamp(middle - start - size / (2.0f * zoom), 0.0f, size * cut);
+		return start + edge / cut;
+	};
+	win->set_zoom(
+			zoom, fixed(float(x - 3 * c_tilesize / 2), float(win->get_start_x()), float(win->get_full_width())),
+			fixed(float(y - 2 * c_tilesize), float(win->get_start_y()), float(win->get_full_height())));
 }
 
 void Game_window::ground_tile_at(int x, int y, int& tx, int& ty, int lift_pixels) const {
@@ -1464,8 +1551,11 @@ void Game_window::get_main_actor_screen(int& x, int& y) {
 		return;
 	}
 	get_shape_location(main_actor, x, y);
-	x -= c_tilesize / 2;
-	y -= c_tilesize / 2;
+	auto zx = float(x - c_tilesize / 2);
+	auto zy = float(y - c_tilesize / 2);
+	win->zoomed(zx, zy);
+	x = int(zx);
+	y = int(zy);
 }
 
 /*
@@ -2939,7 +3029,10 @@ void Game_window::start_actor_alt(
 		}
 	}
 
-	dir = Get_direction_NoWrap(ay - winy, winx - ax);
+	auto zx = float(ax);    // (Where they're seen, zoomed in on someone else.)
+	auto zy = float(ay);
+	win->zoomed(zx, zy);
+	dir = Get_direction_NoWrap(int(zy) - winy, winx - int(zx));
 
 	// Steer around a moving actor just as around a blocked tile.
 	// Only the intended direction and the two alternatives can be used.
@@ -3669,6 +3762,7 @@ void Game_window::paused_combat_select(
 ShapeID Game_window::get_flat(
 		int x, int y    // Window point.
 ) {
+	world_pixel(x, y);
 	int       tx     = screen_tile_x(x);
 	int       ty     = screen_tile_y(y);
 	const int cx     = tx / c_tiles_per_chunk;

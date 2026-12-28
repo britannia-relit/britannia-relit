@@ -470,6 +470,11 @@ void Mouse::set_speed_cursor() {
 		} else {
 			gwin->get_shape_location(gwin->get_main_actor(), ax, ay);
 		}
+		auto zx = float(ax);
+		auto zy = float(ay);
+		gwin->get_win()->zoomed(zx, zy);
+		ax = int(zx);
+		ay = int(zy);
 
 		const int       dy  = ay - mousey;
 		const int       dx  = mousex - ax;

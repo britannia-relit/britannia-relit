@@ -294,6 +294,19 @@ public:
 	// Map a click on the picture back to the world buffer, leaving UI coordinates alone.
 	void world_pixel(int& x, int& y) const;
 
+	// Zooming in with the mouse wheel, smoothly, on the Avatar.
+	static constexpr float max_zoom = 4.0f;
+
+	void zoom_by(float steps);            // Wheel notches; below 0, out.
+	void set_zoom(float z, bool now);     // 1 = all of the view.
+	void update_zoom(uint32 now);         // Each frame: on the way to what's asked for.
+	void apply_zoom();                    // Keep it on the Avatar (after painting).
+	void hold_zoom(bool on);              // While something's painted over the whole view.
+
+	float get_zoom() const {
+		return zoom;
+	}
+
 	int tile_screen_x(int tx) const;
 	int tile_screen_y(int ty) const;
 
@@ -1092,6 +1105,10 @@ private:
 	bool                          smooth_walk_all = false;
 	Uint32                        frame_ticks = 0;    // Time the frame being painted shows.
 	int                           hover_bob   = 0;    // (get_hover_bob.)
+	float                         zoom        = 1.0f;    // The view zoomed in, now...
+	float                         zoom_target = 1.0f;    // ...and once it's there.
+	uint32                        zoom_time   = 0;
+	bool                          zoom_held   = false;
 
 	struct Travel;
 	struct Creature_art;
